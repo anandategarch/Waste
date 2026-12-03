@@ -273,9 +273,10 @@ def _run_pipeline(
                 f"Pertimbangkan key_akhir={last_day_with_data} utk akurasi "
                 f"penuh (tab Pipeline → ubah Key Akhir → Mulai ulang).",
                 2)
-            schema_warnings.append(
-                f"key_akhir={key_akhir} > hari-data-terakhir={last_day_with_data}"
-                f" — S11/SISTEMATIK mati, S1 inflated.")
+            # v2.22.0 — bug laten (ruff F821, pre-existing): append ke
+            # `schema_warnings` yg baru didefinisikan 10 baris di bawah →
+            # NameError tertelan except → baris skip-log palsu. Warning
+            # SUDAH ter-log via _log di atas — append mati dihapus.
     except Exception as exc:  # noqa: BLE001 — deteksi tak boleh crash pipeline
         _log(f"[key_akhir-detect] skip ({exc})", 2)
 
