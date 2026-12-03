@@ -66,7 +66,7 @@ from typing import Any, Callable
 from xml.etree import ElementTree as ET
 
 from openpyxl import load_workbook
-from openpyxl.utils import get_column_letter
+from openpyxl.utils import column_index_from_string, get_column_letter
 
 from .rekap_import import SRC_ROW_COL
 from .utils import load_config
@@ -477,6 +477,68 @@ def _write_zip_replaced_sheet(source_path: Path,
             f"Gagal menulis ZIP baru '{tmp_out.name}': {exc}") from exc
 
 
+def _commit_replacement(tmp_out: Path, src: Path,
+                        logger: Callable[[str], None] | None = None,
+                        bak_msg: str = "") -> None:
+    """v2.22.0 — commit tmp → file asli: retry os.replace → fallback
+    in-place → rescue _KOREKSI (logika IDENTIK v2.19.3/v2.19.4 yang dulu
+    inline di write_day_edits; diekstrak supaya dipakai JALUR LAMA
+    (write_day_edits) dan JALUR BATCH (write_day_edits_batch) — satu
+    sumber kebenaran commit).
+
+    Dipanggil SETELAH file tmp berisi hasil koreksi lengkap + TERVERIFIKASI.
+    Raise SourceWriteError bila total gagal (file asli tetap utuh + file
+    hasil diselamatkan sbg <nama>_KOREKSI.xlsx).
+    """
+    # Ganti file asli dgn tmp — ATOMIK di Windows (MoveFileExW
+    # REPLACE_EXISTING); crash/listrik penuh di tengah = file utuh ATAU
+    # tmp utuh, tak pernah setengah (anti hancur data senyap).
+    # v2.19.3 — RETRY utk kunci transien (AV scan / OneDrive / Excel
+    # baru ditutup). v2.19.4 — backoff LEBIH PANJANG (file 9MB + AV
+    # Defender bisa pegang handle detik-detikan) + FALLBACK in-place
+    # (replace diblokir tapi tulis boleh: ACL deny-delete / atribut
+    # aneh) + rescue <nama>_KOREKSI.xlsx bila TOTAL gagal (file hasil
+    # tetap terbuka Excel — beda dgn .tmp_write.PID tak dikenal Windows).
+    attempts = len(_REPLACE_RETRY_DELAYS) + 1
+    last_perm: PermissionError | None = None
+    for attempt in range(attempts):
+        try:
+            os.replace(tmp_out, src)
+            last_perm = None
+            break
+        except PermissionError as exc:
+            last_perm = exc
+            _log(logger, f"[source_writer] replace gagal (kunci transien?) "
+                         f"— percobaan {attempt + 1}/{attempts}: {exc}")
+            if attempt < len(_REPLACE_RETRY_DELAYS):
+                time.sleep(_REPLACE_RETRY_DELAYS[attempt])
+    if last_perm is not None:
+        # v2.19.4 — FALLBACK: timpa file asli IN-PLACE (buka r+b + salin
+        # tmp + truncate + fsync). Berguna saat os.replace diblokir tapi
+        # open-tulis diizinkan (ACL deny-delete; beberapa state AV).
+        try:
+            _overwrite_in_place(tmp_out, src, logger=logger)
+            last_perm = None
+        except OSError as ip_exc:
+            _log(logger, f"[source_writer] fallback in-place gagal: {ip_exc}")
+            recovery = _rescue_result_file(tmp_out, src, logger=logger)
+            is_rescue = ("_KOREKSI" in recovery.name
+                         and recovery.suffix == src.suffix)
+            raise SourceWriteError(
+                f"Gagal menimpa file asli dgn hasil tulis: {last_perm}\n"
+                f"Umumnya: file '{src.name}' sedang DIBUKA di Excel/program "
+                f"lain (mengunci file). TUTUP dulu (Excel: File → Close / "
+                f"keluar Excel), lalu klik \"Simpan koreksi\" ulang.\n"
+                f"File HASIL (sudah berisi koreksi) aman tersimpan di:\n"
+                f"  {recovery}\n"
+                + ("— sudah diberi nama _KOREKSI.xlsx: bisa langsung dibuka "
+                   "di Excel, atau rename menggantikan file asli setelah "
+                   "Excel ditutup.\n" if is_rescue else
+                   "— bisa ditukar manual (rename) bila perlu.\n")
+                + f"File asli TIDAK berubah. Backup: {bak_msg}."
+            ) from ip_exc
+
+
 def write_day_edits(
     source_path: str | os.PathLike,
     src_row: int,
@@ -776,53 +838,10 @@ def write_day_edits(
         except OSError:
             pass
         raise
-    # Ganti file asli dgn tmp — ATOMIK di Windows (MoveFileExW
-    # REPLACE_EXISTING); crash/listrik penuh di tengah = file utuh ATAU
-    # tmp utuh, tak pernah setengah (anti hancur data senyap).
-    # v2.19.3 — RETRY utk kunci transien (AV scan / OneDrive / Excel
-    # baru ditutup). v2.19.4 — backoff LEBIH PANJANG (file 9MB + AV
-    # Defender bisa pegang handle detik-detikan) + FALLBACK in-place
-    # (replace diblokir tapi tulis boleh: ACL deny-delete / atribut
-    # aneh) + rescue <nama>_KOREKSI.xlsx bila TOTAL gagal (file hasil
-    # tetap terbuka Excel — beda dgn .tmp_write.PID tak dikenal Windows).
-    attempts = len(_REPLACE_RETRY_DELAYS) + 1
-    last_perm: PermissionError | None = None
-    for attempt in range(attempts):
-        try:
-            os.replace(tmp_out, src)
-            last_perm = None
-            break
-        except PermissionError as exc:
-            last_perm = exc
-            _log(logger, f"[source_writer] replace gagal (kunci transien?) "
-                         f"— percobaan {attempt + 1}/{attempts}: {exc}")
-            if attempt < len(_REPLACE_RETRY_DELAYS):
-                time.sleep(_REPLACE_RETRY_DELAYS[attempt])
-    if last_perm is not None:
-        # v2.19.4 — FALLBACK: timpa file asli IN-PLACE (buka r+b + salin
-        # tmp + truncate + fsync). Berguna saat os.replace diblokir tapi
-        # open-tulis diizinkan (ACL deny-delete; beberapa state AV).
-        try:
-            _overwrite_in_place(tmp_out, src, logger=logger)
-            last_perm = None
-        except OSError as ip_exc:
-            _log(logger, f"[source_writer] fallback in-place gagal: {ip_exc}")
-            recovery = _rescue_result_file(tmp_out, src, logger=logger)
-            is_rescue = ("_KOREKSI" in recovery.name
-                         and recovery.suffix == src.suffix)
-            raise SourceWriteError(
-                f"Gagal menimpa file asli dgn hasil tulis: {last_perm}\n"
-                f"Umumnya: file '{src.name}' sedang DIBUKA di Excel/program "
-                f"lain (mengunci file). TUTUP dulu (Excel: File → Close / "
-                f"keluar Excel), lalu klik \"Simpan koreksi\" ulang.\n"
-                f"File HASIL (sudah berisi koreksi) aman tersimpan di:\n"
-                f"  {recovery}\n"
-                + ("— sudah diberi nama _KOREKSI.xlsx: bisa langsung dibuka "
-                   "di Excel, atau rename menggantikan file asli setelah "
-                   "Excel ditutup.\n" if is_rescue else
-                   "— bisa ditukar manual (rename) bila perlu.\n")
-                + f"File asli TIDAK berubah. Backup: {bak_msg}."
-            ) from ip_exc
+    # Ganti file asli dgn tmp — v2.22.0: logika commit (retry → fallback
+    # in-place → rescue) diekstrak ke _commit_replacement (dipakai bersama
+    # jalur batch write_day_edits_batch); perilaku IDENTIK v2.19.3/v2.19.4.
+    _commit_replacement(tmp_out, src, logger=logger, bak_msg=bak_msg)
     _log(logger, f"[source_writer] SIMPAN OK (via XML) — {cells_written} sel "
                  f"hari + TOTAL {'diupdate' if total_updated else 'tidak ada'}")
 
@@ -886,3 +905,749 @@ def write_day_edits(
         "backup": str(backup_path) if backup_path is not None else "",
         "changes": changes,
     }
+
+
+# ============================================================
+# v2.22.0 — TRUE BATCH WRITER: SATU FILE SUMBER = SATU TRANSAKSI
+# ============================================================
+# Latar audit v2.22.0 (docs/AUDIT_V2220_UPDATE_NILAI.md):
+#   BatchUpdateWorker lama memanggil write_day_edits() PER BARIS —
+#   file sumber yang sama dibuka ~2×N×R kali (openpyxl), sheet XML
+#   didecode N×R kali, dan SELURUH ZIP workbook DITULIS ULANG +
+#   os.replace N×R kali. 20 koreksi di satu file = 20 full rewrite.
+#
+# write_day_edits_batch() memproses SEMUA koreksi satu file sebagai
+# SATU transaksi:
+#   1. VALIDASI semua patch (input, konflik sel, hari vs header).
+#   2. Resolve sheet + mapping kolom hari SEKALI.
+#   3. Baca sheet XML SEKALI; nilai lama semua baris target
+#      diparse dari string XML yang sama (tanpa openpyxl per baris).
+#   4. Patch XML single-pass per baris (splicing) — TOTAL dihitung
+#      ulang HANYA utk baris terdampak; formula <f> dipertahankan.
+#   5. SATU full ZIP rewrite (tmp) → verifikasi tmp → SATU commit
+#      os.replace (retry → in-place → rescue) → verifikasi final.
+#
+# Kontrak transaksi (anti sebagian-tulis):
+#   - Validasi/patch/build gagal → file asli TIDAK tersentuh (tmp
+#     dibersihkan; TIDAK ada commit parsial).
+#   - Commit gagal → file asli utuh + hasil diselamatkan ke
+#     <nama>_KOREKSI.xlsx (pola v2.19.4).
+#   - Verifikasi gagal → raise (pemanggil TIDAK menandai sukses).
+#
+# Progress: payload dict terstruktur per fase (phase/counter/percent)
+# dari operasi yang BENAR-BENAR berlangsung — fase tanpa ukuran
+# pekerjaan jujur tidak menaikkan persen palsu. Pembatalan hanya di
+# checkpoint aman (tidak saat os.replace atomik berlangsung).
+
+# Fase batch (urutan tetap — kontrak UI checklist & test).
+BATCH_PHASES: tuple[str, ...] = (
+    "VALIDATING", "READING_SOURCE", "RESOLVING_SHEET", "APPLYING_EDITS",
+    "RECALCULATING_TOTAL", "BUILDING_TEMP", "REPLACING_SOURCE",
+    "VERIFYING", "COMPLETED",
+)
+PHASE_FAILED = "FAILED"
+PHASE_CANCELLED = "CANCELLED"
+
+# Bobot fase dalam SATU file (fraksi 0..1; total = 1.0). Fase ber-sub
+# True punya sub-progres nyata (baris/sel); sub False = persen berhenti
+# di batas bawah fase selama operasi berjalan (jujur, bukan timer palsu).
+_PHASE_BOUNDS: dict[str, tuple[float, float, bool]] = {
+    "VALIDATING": (0.00, 0.04, False),
+    "READING_SOURCE": (0.04, 0.18, False),
+    "RESOLVING_SHEET": (0.18, 0.22, False),
+    "APPLYING_EDITS": (0.22, 0.54, True),
+    "RECALCULATING_TOTAL": (0.54, 0.60, True),
+    "BUILDING_TEMP": (0.60, 0.72, True),   # sub: 0-0.5 tulis ZIP, 0.5-1 verifikasi tmp
+    "REPLACING_SOURCE": (0.72, 0.76, False),
+    "VERIFYING": (0.76, 0.98, True),       # verifikasi file final (100% HANYA di COMPLETED)
+    "COMPLETED": (1.00, 1.00, False),
+}
+
+
+class SourceWriteCancelled(Exception):
+    """Batch dibatalkan user di checkpoint aman.
+
+    File asli TIDAK tersentuh (pembatalan hanya diizinkan sebelum
+    commit os.replace). Pemanggil menerjemahkan ke fase CANCELLED
+    (entry tetap 'pending' — bukan 'failed')."""
+
+
+def _batch_emit(cb: Callable[[dict], None] | None, phase: str, message: str,
+                fctx: dict, sub: float | None = None,
+                processed_rows: int = 0, processed_cells: int = 0) -> None:
+    """Kirim payload progres terstruktur ke callback (best-effort —
+    callback rusak tidak boleh menggagalkan penulisan)."""
+    if cb is None:
+        return
+    total_files = max(1, int(fctx.get("total_files", 1) or 1))
+    file_index = int(fctx.get("file_index", 0) or 0)
+    lo, hi, _has_sub = _PHASE_BOUNDS.get(phase, (0.0, 1.0, False))
+    if phase == "COMPLETED":
+        w = 1.0
+    elif sub is None:
+        w = lo
+    else:
+        w = lo + (hi - lo) * max(0.0, min(1.0, float(sub)))
+    percent = 100.0 * (file_index + w) / total_files
+    payload = {
+        "phase": phase,
+        "current_file": fctx.get("current_file", ""),
+        "file_index": file_index,
+        "total_files": total_files,
+        "processed_entries": int(fctx.get("processed_entries", 0) or 0),
+        "total_entries": int(fctx.get("total_entries", 0) or 0),
+        "processed_rows": int(fctx.get("base_rows", 0) or 0) + processed_rows,
+        "total_rows": int(fctx.get("total_rows", 0) or 0),
+        "processed_cells": int(fctx.get("base_cells", 0) or 0) + processed_cells,
+        "total_cells": int(fctx.get("total_cells", 0) or 0),
+        "percent": round(percent, 2),
+        "message": message,
+    }
+    try:
+        cb(payload)
+    except Exception:  # noqa: BLE001 — progres tak boleh merusak penulisan
+        _LOG.warning("progress_callback batch gagal", exc_info=True)
+
+
+def _cancel_checkpoint(cancel_check: Callable[[], bool] | None,
+                       where: str) -> None:
+    """Checkpoint pembatalan di titik AMAN (sebelum/sesudah kerja blok,
+    ANTAR baris — tidak pernah di tengah os.replace atomik)."""
+    if cancel_check is not None:
+        try:
+            if cancel_check():
+                raise SourceWriteCancelled(
+                    f"Batch dibatalkan ({where}) — file asli tidak "
+                    f"tersentuh.")
+        except SourceWriteCancelled:
+            raise
+        except Exception:  # noqa: BLE001 — cancel_check rusak = lanjut
+            _LOG.warning("cancel_check batch raise (diabaikan)", exc_info=True)
+
+
+# --- Parsing XML per-baris (hemat memori: satu scan, string splice) ---
+
+_ROW_OPEN_PAT = re.compile(r"<row\b([^>]*)>")
+_ROW_R_PAT = re.compile(r'\br="(\d+)"')
+_CELL_TAG_PAT = re.compile(r"<c\b([^>]*?)(/?)>")
+_V_PAT = re.compile(r"<v(?:/>|>([^<]*)</v>)")
+_CELL_REF_PAT = re.compile(r"([A-Z]+)(\d+)")
+
+
+def _scan_row_spans(sheet_xml: str,
+                    wanted: set[int]) -> dict[int, tuple[int, int]]:
+    """Satu scan XML → span (start, end) elemen <row> untuk baris target.
+
+    Return {row: (start, end-exklusive)}. Baris self-closing
+    (`<row r="5" .../>`) punya span = tag itu sendiri (caller akan
+    membukanya bila perlu menyisip sel). Baris tak ada di XML → TIDAK
+    ada di hasil (caller putuskan: raise jujur)."""
+    spans: dict[int, tuple[int, int]] = {}
+    for m in _ROW_OPEN_PAT.finditer(sheet_xml):
+        attrs = m.group(1)
+        rm = _ROW_R_PAT.search(attrs)
+        if rm is None:
+            continue
+        r = int(rm.group(1))
+        if r not in wanted:
+            continue
+        if attrs.rstrip().endswith("/"):
+            spans[r] = (m.start(), m.end())
+        else:
+            close = sheet_xml.find("</row>", m.end())
+            if close == -1:
+                continue  # XML rusak — baris dianggap tak ada (raise jujur)
+            spans[r] = (m.start(), close + len("</row>"))
+    return spans
+
+
+def _read_row_cells(row_xml: str) -> dict[str, str]:
+    """Parse nilai numerik sel dalam SATU elemen <row>.
+
+    Return {cell_ref: raw <v> str}. Sel non-numerik (t≠n) & self-closing
+    dilewati (patch akan raise jujur bila sel itu ditarget)."""
+    out: dict[str, str] = {}
+    for m in _CELL_TAG_PAT.finditer(row_xml):
+        if m.group(2) == "/":
+            continue  # self-closing — tak punya nilai
+        attrs = m.group(1)
+        rm = re.search(r'\br="([A-Z]+\d+)"', attrs)
+        if rm is None:
+            continue
+        tm = re.search(r'\st="([^"]*)"', attrs)
+        if tm and tm.group(1) != "n":
+            continue  # string/bool/err — bukan nilai hari numerik
+        close = row_xml.find("</c>", m.end())
+        if close == -1:
+            continue
+        vm = _V_PAT.search(row_xml[m.end():close])
+        if vm is not None:
+            # <v/> (kosong bergaya) → "" — caller perlakukan None.
+            out[rm.group(1)] = vm.group(1) if vm.group(1) is not None else ""
+    return out
+
+
+def _insert_cell_in_row(row_xml: str, cell_ref: str,
+                        val_str: str) -> str:
+    """Sisipkan sel baru ke elemen <row> pada posisi kolom yang benar
+    (sel dalam row XLSX harus urut kolom naik). Baris self-closing
+    dibuka dulu (`<row .../>` → `<row ...>…</row>`).
+
+    Dipakai utk baris SPARSE: sel hari tak ada di XML (data kosong)
+    → sel DIBUAT (nilai ditulis) — dulu write_day_edits menolak
+    ("Sel tidak ditemukan"); kini baris yang ADA tapi selnya kosong
+    ditangani jujur (audit v2.22.0 tugas B: sparse & sel kosong)."""
+    new_cell = f'<c r="{cell_ref}"><v>{val_str}</v></c>'
+    m = _ROW_OPEN_PAT.match(row_xml)
+    if m is None:
+        return row_xml  # bukan elemen row — caller sudah guard
+    attrs = m.group(1)
+    if attrs.rstrip().endswith("/"):
+        open_tag = "<row" + attrs.rstrip()[:-1] + ">"
+        return open_tag + new_cell + "</row>"
+    ref_m = _CELL_REF_PAT.fullmatch(cell_ref)
+    if ref_m is None:
+        return row_xml
+    target_ci = column_index_from_string(ref_m.group(1))
+    insert_at: int | None = None
+    for cm in _CELL_TAG_PAT.finditer(row_xml):
+        cr = re.search(r'\br="([A-Z]+)(\d+)"', cm.group(1))
+        if cr is None:
+            continue
+        ci = column_index_from_string(cr.group(1))
+        if ci > target_ci:
+            insert_at = cm.start()
+            break
+    if insert_at is None:
+        close = row_xml.rfind("</row>")
+        insert_at = close if close != -1 else len(row_xml)
+    return row_xml[:insert_at] + new_cell + row_xml[insert_at:]
+
+
+def _fmt_xml_num(v: float) -> str:
+    """Format nilai numerik utk XML: int bulat tanpa desimal, else repr
+    (konvensi write_day_edits lama — konsisten parser Excel)."""
+    f = float(v)
+    if f.is_integer():
+        return str(int(f))
+    return repr(f)
+
+
+def _verify_batch_rows(path: Path, sheet_name: str,
+                       row_expect: dict[int, dict],
+                       day_col_map: dict[str, int],
+                       total_col: int | None,
+                       what: str, bak_msg: str) -> None:
+    """Baca-ulang + verifikasi SEMUA baris target via openpyxl
+    (SEKALI per file — bukan per baris seperti jalur lama).
+
+    row_expect: {row: {"days": {day: want}, "total": want | None,
+                        "total_updated": bool}}.
+    Raise SourceWriteError saat mismatch (anti sukses palsu).
+
+    File sementara (suffix .tmp_write.PID) dibuka sbg FILE OBJECT —
+    validasi ekstensi openpyxl hanya berlaku utk path string, padahal
+    isi ZIP-nya xlsx valid (commit os.replace menyerahkan nama asli)."""
+    try:
+        # Path str dgn ekstensi dikenal → buka langsung; tmp (ekstensi
+        # asing) → file object (skip extension-check, cek isi ZIP).
+        suffix = Path(path).suffix.lower()
+        if suffix in (".xlsx", ".xlsm", ".xltx", ".xltm"):
+            wb = load_workbook(path, read_only=True, data_only=True)
+            wb_ctx = None
+        else:
+            fh = open(path, "rb")
+            wb = load_workbook(fh, read_only=True, data_only=True)
+            wb_ctx = fh
+    except Exception as exc:
+        raise SourceWriteError(
+            f"{what} GAGAL: tak bisa membuka ulang workbook: {exc}. "
+            f"Backup: {bak_msg}.") from exc
+    try:
+        if sheet_name not in wb.sheetnames:
+            raise SourceWriteError(
+                f"{what} GAGAL: sheet '{sheet_name}' tak ada saat "
+                f"verifikasi. Backup: {bak_msg}.")
+        ws = wb[sheet_name]
+        want_rows = set(row_expect)
+        max_want = max(want_rows)
+        got: dict[int, tuple] = {}
+        for i, vals in enumerate(ws.iter_rows(values_only=True), start=1):
+            if i in want_rows:
+                got[i] = vals
+            if i >= max_want:
+                break
+        for r in sorted(row_expect):
+            exp = row_expect[r]
+            vals = got.get(r)
+            if vals is None:
+                raise SourceWriteError(
+                    f"{what} GAGAL: baris {r} tak terbaca ulang. "
+                    f"Backup: {bak_msg}.")
+            for day, want in sorted(exp["days"].items()):
+                col = day_col_map[day]
+                g = vals[col - 1] if col - 1 < len(vals) else None
+                if not (isinstance(g, (int, float))
+                        and abs(float(g) - float(want)) < 1e-9):
+                    raise SourceWriteError(
+                        f"{what} GAGAL hari {day} (baris {r}): tulis "
+                        f"{want!r} tapi baca-ulang {g!r}. File MUNGKIN "
+                        f"korup — jangan dipakai. Backup: {bak_msg}.")
+            if exp.get("total_updated") and total_col is not None:
+                want_t = exp.get("total")
+                gt = (vals[total_col - 1]
+                      if total_col - 1 < len(vals) else None)
+                if not (isinstance(gt, (int, float))
+                        and abs(float(gt) - float(want_t)) < 1e-9):
+                    raise SourceWriteError(
+                        f"{what} GAGAL TOTAL (baris {r}): tulis {want_t!r} "
+                        f"tapi baca-ulang {gt!r}. File MUNGKIN korup. "
+                        f"Backup: {bak_msg}.")
+    finally:
+        wb.close()
+        if wb_ctx is not None:
+            wb_ctx.close()
+
+
+def write_day_edits_batch(
+    source_path: str | os.PathLike,
+    updates: list[dict],
+    progress_callback: Callable[[dict], None] | None = None,
+    cancel_check: Callable[[], bool] | None = None,
+    logger: Callable[[str], None] | None = None,
+    config: dict | None = None,
+    backup: bool = False,
+    file_context: dict | None = None,
+) -> dict[str, Any]:
+    """Tulis BATCH koreksi hari 1-31 ke SATU file sumber — satu transaksi.
+
+    Parameter:
+      source_path      : path file Excel sumber (REKAP MENTAH).
+      updates          : list patch per baris fisik:
+                         [{"src_row": int, "day_edits": {hari: nilai}},
+                          ...] — kunci lain (mis. "entry_idx") diabaikan
+                         (dipakai pemanggil utk penelusuran).
+      progress_callback: callable(dict) — payload fase terstruktur
+                         (phase/current_file/file_index/total_files/
+                         processed_entries/total_entries/processed_rows/
+                         total_rows/processed_cells/total_cells/percent/
+                         message). Best-effort, tak pernah menggagalkan
+                         penulisan.
+      cancel_check     : callable() -> bool — checkpoint pembatalan di
+                         titik aman (antar baris / sebelum commit; TIDAK
+                         saat os.replace). True → SourceWriteCancelled.
+      logger           : callback pipeline-style (opsional).
+      config           : config dict (default load_config()).
+      backup           : False default (permintaan user v2.19.4 — langsung
+                         timpa tanpa file backup).
+      file_context     : info file dari pemanggil (multi-file batch):
+                         current_file/file_index/total_files/
+                         processed_entries/total_entries/base_rows/
+                         total_rows/base_cells/total_cells — dipakai utk
+                         agregat lintas-file di payload progres.
+
+    Return dict:
+      ok=True, sheet, source, rows_written, cells_written, totals_updated,
+      backup, changes (list per sel), row_results (list per baris),
+      verified=True, duration_s, rescue ("").
+
+    Raise:
+      SourceWriteError      — validasi/konflik/penulisan/commit/verifikasi
+                              gagal (file asli utuh kecuali noted).
+      SourceWriteCancelled  — dibatalkan di checkpoint aman (file asli
+                              utuh, entry tetap pending).
+    """
+    t0 = time.perf_counter()
+    src = Path(source_path)
+    fctx = dict(file_context or {})
+    fctx.setdefault("current_file", src.name)
+    # ---- FASE 1: VALIDATING (file asli BELUM disentuh) ----
+    if not src.exists():
+        raise SourceWriteError(f"File sumber tidak ditemukan: {src}")
+    if not src.is_file():
+        raise SourceWriteError(f"Path sumber bukan file: {src}")
+    if not updates:
+        raise SourceWriteError(
+            "updates kosong — tidak ada koreksi untuk ditulis")
+    # Normalisasi + validasi input; gabung per baris; deteksi konflik.
+    merged: dict[int, dict[str, float]] = {}
+    provenance: dict[tuple[int, str], float] = {}
+    for u in updates:
+        try:
+            r = int(u.get("src_row"))
+        except (TypeError, ValueError) as exc:
+            raise SourceWriteError(
+                f"src_row harus integer, dapat {u.get('src_row')!r}") from exc
+        if r < 2:
+            raise SourceWriteError(
+                f"src_row harus ≥2 (baris 1 = header); dapat {r}")
+        day_edits = u.get("day_edits") or {}
+        if not day_edits:
+            raise SourceWriteError(
+                f"day_edits kosong utk baris {r} — tidak ada koreksi")
+        for day, val in day_edits.items():
+            day_s = str(day).strip()
+            if day_s not in DAY_COLUMNS:
+                raise SourceWriteError(
+                    f"Hari {day!r} invalid (baris {r}) — harus salah satu "
+                    f"dari 1..31")
+            if val is None or (isinstance(val, float) and val != val):
+                num = 0.0  # None/NaN → 0 (konsistensi TOTAL; konvensi lama)
+            else:
+                try:
+                    num = float(val)
+                except (TypeError, ValueError) as exc:
+                    raise SourceWriteError(
+                        f"Nilai hari {day_s} (baris {r}) bukan numerik: "
+                        f"{val!r}") from exc
+                if num != num:
+                    raise SourceWriteError(
+                        f"Nilai hari {day_s} (baris {r}) NaN — tolak")
+                if num < 0:
+                    raise SourceWriteError(
+                        f"Nilai hari {day_s} (baris {r}) negatif ({num}) — "
+                        f"tolak (waste tidak boleh < 0)")
+                if num > 1e9:
+                    raise SourceWriteError(
+                        f"Nilai hari {day_s} (baris {r}) absurd ({num}) — "
+                        f"tolak (batas wajar 1e9)")
+            key = (r, day_s)
+            if key in provenance:
+                if abs(provenance[key] - num) > 1e-9:
+                    raise SourceWriteError(
+                        f"KONFLIK: baris {r} hari {day_s} diminta dua nilai "
+                        f"berbeda ({provenance[key]!r} dan {num!r}) — "
+                        f"hapus salah satu koreksi lalu ulangi. File TIDAK "
+                        f"diubah.")
+                continue  # duplikat nilai sama → merge (idempoten)
+            provenance[key] = num
+            merged.setdefault(r, {})[day_s] = num
+    total_rows = len(merged)
+    total_cells = sum(len(d) for d in merged.values())
+    # Pemanggil multi-file menyuplai agregat GLOBAL (base/total lintas
+    # file); panggilan langsung tanpa file_context → default agregat file
+    # INI supaya counter payload tidak tampil 0/0.
+    fctx.setdefault("total_rows", total_rows)
+    fctx.setdefault("total_cells", total_cells)
+    # Event VALIDATING dipancar SETELAH validasi input selesai supaya
+    # counter payload sudah akurat (N koreksi → R baris × C sel).
+    _batch_emit(progress_callback, "VALIDATING",
+                f"Validasi OK: {len(updates)} koreksi → {total_rows} baris "
+                f"× {total_cells} sel ke '{src.name}'…", fctx)
+    _log(logger, f"[source_writer][batch] {len(updates)} koreksi → "
+                 f"{total_rows} baris × {total_cells} sel ke '{src.name}'"
+                 + ("" if backup else " (TANPA backup — user yakin perubahan)"))
+    # Pre-check kunci tulis SEKALI (Excel terbuka / read-only / AV sync).
+    _assert_writable(src, logger=logger)
+    _cancel_checkpoint(cancel_check, "setelah validasi")
+    bak_msg = "(backup dilewati — TIDAK ada cadangan)"
+
+    # ---- FASE 2: READING_SOURCE (resolve sheet — sekali per file) ----
+    _batch_emit(progress_callback, "READING_SOURCE",
+                f"Membaca workbook sumber '{src.name}'…", fctx)
+    sheet_name, header_row_0 = _resolve_sheet(src, config=config,
+                                              logger=logger)
+    header_row_1 = header_row_0 + 1
+    _log(logger, f"[source_writer][batch] sheet target: '{sheet_name}' "
+                 f"(header baris {header_row_1})")
+
+    # ---- FASE 3: RESOLVING_SHEET (XML path + mapping kolom hari) ----
+    _batch_emit(progress_callback, "RESOLVING_SHEET",
+                "Mencari sheet & mapping kolom hari…", fctx)
+    try:
+        with zipfile.ZipFile(src, "r") as zf:
+            sheet_xml_path = _resolve_sheet_xml_path(zf, sheet_name)
+            sheet_xml_bytes = zf.read(sheet_xml_path)
+    except SourceWriteError:
+        raise
+    except Exception as exc:
+        raise SourceWriteError(
+            f"Gagal membaca ZIP xlsx '{src.name}': {exc}") from exc
+    _log(logger, f"[source_writer][batch] sheet XML path: {sheet_xml_path} "
+                 f"({len(sheet_xml_bytes):,} bytes)")
+    try:
+        sheet_xml = sheet_xml_bytes.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise SourceWriteError(
+            f"Sheet XML sumber bukan UTF-8 valid ({exc}) — tolak menulis "
+            f"supaya file tidak rusak. Backup: {bak_msg}.") from exc
+    del sheet_xml_bytes
+    # Mapping kolom hari via openpyxl read_only SEKALI (baris header di
+    # atas — iterasi murah; konsisten logika write_day_edits lama:
+    # kemunculan PERTAMA menang, duplikat header diabaikan).
+    try:
+        wb_ro = load_workbook(src, read_only=True, data_only=True)
+    except Exception as exc:
+        raise SourceWriteError(
+            f"Gagal membuka workbook '{src.name}' (read_only): {exc}") from exc
+    day_col_map: dict[str, int] = {}
+    total_col: int | None = None
+    try:
+        if sheet_name not in wb_ro.sheetnames:
+            raise SourceWriteError(
+                f"Sheet '{sheet_name}' tidak ada di workbook. Tersedia: "
+                f"{', '.join(wb_ro.sheetnames[:5])}")
+        ws = wb_ro[sheet_name]
+        header_iter = ws.iter_rows(min_row=header_row_1,
+                                   max_row=header_row_1, values_only=True)
+        try:
+            header_vals = next(header_iter)
+        except StopIteration:
+            raise SourceWriteError(
+                f"Sheet '{sheet_name}' kosong — tak ada baris header")
+        for ci, hv in enumerate(header_vals, start=1):
+            if hv is None:
+                continue
+            if isinstance(hv, float) and hv.is_integer():
+                hv = int(hv)
+            s = str(hv).strip()
+            if s in DAY_COLUMNS and s not in day_col_map:
+                day_col_map[s] = ci
+            elif s.upper() == "TOTAL" and total_col is None:
+                total_col = ci
+    finally:
+        wb_ro.close()
+    _log(logger, f"[source_writer][batch] header map: {len(day_col_map)} "
+                 f"kolom hari, TOTAL "
+                 f"{'kolom ' + str(total_col) if total_col else 'TIDAK ADA'}")
+    for r, days in merged.items():
+        for day_s in days:
+            if day_s not in day_col_map:
+                raise SourceWriteError(
+                    f"Hari {day_s} (baris {r}) tidak ada di header sheet "
+                    f"'{sheet_name}' (baris {header_row_1}). Kolom hari "
+                    f"tersedia: {', '.join(sorted(day_col_map, key=int))}")
+    _cancel_checkpoint(cancel_check, "setelah resolve sheet")
+
+    # ---- FASE 4: APPLYING_EDITS (patch XML single-pass per baris) ----
+    _batch_emit(progress_callback, "APPLYING_EDITS",
+                f"Membaca nilai lama {total_rows} baris target & "
+                f"menerapkan {total_cells} koreksi sel…", fctx,
+                sub=0.0)
+    row_spans = _scan_row_spans(sheet_xml, set(merged))
+    # Baris target yang TIDAK ada di XML sama sekali → tolak jujur
+    # (baris kosong total / melebihi data — konsisten jalur lama).
+    missing_rows = sorted(set(merged) - set(row_spans))
+    if missing_rows:
+        raise SourceWriteError(
+            f"Baris {', '.join(f'#{r}' for r in missing_rows[:8])} tidak ada "
+            f"di sheet XML '{sheet_name}' (baris kosong total / melebihi "
+            f"data). Koreksi dibatalkan — file TIDAK berubah. "
+            f"Backup: {bak_msg}.")
+    # Nilai lama semua baris target (dari string XML yang sama — tanpa
+    # openpyxl per baris). total_old per baris = sum semua kolom hari.
+    old_vals: dict[int, dict[str, str]] = {}
+    row_day_sums: dict[int, float] = {}
+    for r in sorted(merged):
+        s, e = row_spans[r]
+        cells = _read_row_cells(sheet_xml[s:e])
+        old_vals[r] = cells
+        day_sum = 0.0
+        for day_s, ci in day_col_map.items():
+            raw = cells.get(f"{get_column_letter(ci)}{r}")
+            if raw:
+                try:
+                    day_sum += float(raw)
+                except ValueError:
+                    pass  # nilai aneh — perlakukan 0 (patch akan raise bila ditarget)
+        row_day_sums[r] = day_sum
+    # Patch: hari → sel; nilai lama tercatat utk laporan perubahan.
+    changes: list[dict[str, Any]] = []
+    new_row_xml: dict[int, str] = {}
+    cells_done = 0
+    rows_order = sorted(merged)
+    for idx, r in enumerate(rows_order):
+        _cancel_checkpoint(cancel_check, f"sebelum baris {r}")
+        s, e = row_spans[r]
+        row_xml = new_row_xml.get(r, sheet_xml[s:e])
+        day_edits = merged[r]
+        to_insert: list[tuple[str, str]] = []
+        row_changes: list[dict[str, Any]] = []
+        for day_s in sorted(day_edits, key=int):
+            ci = day_col_map[day_s]
+            cell_ref = f"{get_column_letter(ci)}{r}"
+            val_str = _fmt_xml_num(day_edits[day_s])
+            row_xml, found, _old = _replace_cell_v_xml(
+                row_xml, cell_ref, val_str)
+            if not found:
+                to_insert.append((cell_ref, val_str))
+                old_norm = None
+            else:
+                raw_old = old_vals[r].get(cell_ref)
+                old_norm = (None if not raw_old else _safe_float(raw_old))
+            row_changes.append({
+                "src_row": r, "day": day_s, "xl_col": ci,
+                "xl_col_letter": get_column_letter(ci),
+                "cell_ref": cell_ref,
+                "old": old_norm, "new": float(day_edits[day_s]),
+            })
+            cells_done += 1
+        # Sel hilang (baris sparse) → sisip urut kolom naik.
+        for cell_ref, val_str in sorted(
+                to_insert, key=lambda kv: column_index_from_string(
+                    _CELL_REF_PAT.fullmatch(kv[0]).group(1))):
+            row_xml = _insert_cell_in_row(row_xml, cell_ref, val_str)
+            _log(logger, f"[source_writer][batch] sel {cell_ref} tak ada "
+                         f"di XML — DIBUAT (baris sparse).")
+        new_row_xml[r] = row_xml
+        changes.extend(row_changes)
+        _batch_emit(progress_callback, "APPLYING_EDITS",
+                    f"Menerapkan koreksi baris #{r} "
+                    f"({idx + 1}/{total_rows})…", fctx,
+                    sub=(idx + 1) / total_rows, processed_rows=idx + 1,
+                    processed_cells=cells_done)
+
+    # ---- FASE 5: RECALCULATING_TOTAL (hanya baris terdampak) ----
+    _batch_emit(progress_callback, "RECALCULATING_TOTAL",
+                f"Menghitung ulang TOTAL {total_rows} baris terdampak…",
+                fctx, sub=0.0, processed_rows=total_rows,
+                processed_cells=cells_done)
+    row_results: list[dict[str, Any]] = []
+    totals_updated = 0
+    row_expect: dict[int, dict] = {}
+    for idx, r in enumerate(rows_order):
+        _cancel_checkpoint(cancel_check, f"sebelum TOTAL baris {r}")
+        row_xml = new_row_xml[r]
+        # TOTAL baru = sum kolom hari (nilai lama + koreksi).
+        day_sum = row_day_sums[r]
+        for day_s, num in merged[r].items():
+            raw_old = old_vals[r].get(
+                f"{get_column_letter(day_col_map[day_s])}{r}")
+            old_v = _safe_float(raw_old) if raw_old else 0.0
+            day_sum += float(num) - old_v
+        total_updated = False
+        prev_total = _safe_float(old_vals[r].get(
+            f"{get_column_letter(total_col)}{r}")) if total_col else None
+        total_new: float | None = None
+        if total_col is not None:
+            total_ref = f"{get_column_letter(total_col)}{r}"
+            row_xml, found_t, _ = _replace_cell_v_xml(
+                row_xml, total_ref, _fmt_xml_num(day_sum))
+            if not found_t:
+                _log(logger, f"[source_writer][batch] WARNING: sel TOTAL "
+                             f"{total_ref} tak ditemukan — TOTAL baris {r} "
+                             f"tidak diupdate (koreksi hari tetap tersimpan).")
+            else:
+                total_updated = True
+                totals_updated += 1
+                total_new = float(day_sum)
+            new_row_xml[r] = row_xml
+        row_results.append({
+            "src_row": r,
+            "cells_written": len(merged[r]),
+            "total_updated": total_updated,
+            "prev_total": prev_total,
+            "total_new": total_new,
+            "changes": [c for c in changes if c["src_row"] == r],
+        })
+        row_expect[r] = {
+            "days": {d: float(v) for d, v in merged[r].items()},
+            "total": total_new, "total_updated": total_updated,
+        }
+        _batch_emit(progress_callback, "RECALCULATING_TOTAL",
+                    f"TOTAL baris #{r} dihitung ulang ({idx + 1}/"
+                    f"{total_rows})…", fctx,
+                    sub=(idx + 1) / total_rows, processed_rows=total_rows,
+                    processed_cells=cells_done)
+
+    # Splice SEMUA baris terpatch ke sheet XML (urutan span naik —
+    # satu pass, tanpa salinan string penuh per sel seperti jalur lama).
+    parts: list[str] = []
+    last = 0
+    for r in rows_order:
+        s, e = row_spans[r]
+        parts.append(sheet_xml[last:s])
+        parts.append(new_row_xml[r])
+        last = e
+    parts.append(sheet_xml[last:])
+    new_sheet_xml = "".join(parts)
+    del sheet_xml, new_row_xml
+
+    # ---- FASE 6: BUILDING_TEMP (satu full ZIP rewrite per file) ----
+    _cancel_checkpoint(cancel_check, "sebelum menyusun file sementara")
+    _batch_emit(progress_callback, "BUILDING_TEMP",
+                f"Menyusun file Excel sementara ({len(new_sheet_xml):,} "
+                f"karakter sheet XML)…", fctx, sub=0.0,
+                processed_rows=total_rows, processed_cells=cells_done)
+    tmp_out = src.with_suffix(f".tmp_write.{os.getpid()}")
+    try:
+        _write_zip_replaced_sheet(src, sheet_xml_path, new_sheet_xml, tmp_out)
+    except SourceWriteError:
+        try:
+            tmp_out.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    # Verifikasi file SEMENTARA sebelum commit (anti commit file rusak:
+    # file asli masih utuh bila verifikasi tmp gagal).
+    _batch_emit(progress_callback, "BUILDING_TEMP",
+                "Memverifikasi file sementara (baca ulang)…", fctx,
+                sub=0.5, processed_rows=total_rows,
+                processed_cells=cells_done)
+    try:
+        _verify_batch_rows(tmp_out, sheet_name, row_expect, day_col_map,
+                           total_col, "VERIFIKASI-TEMP", bak_msg)
+    except SourceWriteError:
+        try:
+            tmp_out.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+    # ---- FASE 7: REPLACING_SOURCE (satu commit per file — atomik) ----
+    # TIDAK ada checkpoint batal di sini: penggantian atomik sedang
+    # berlangsung (diputuskan sebelumnya — see _cancel_checkpoint di atas).
+    backup_path: Path | None = None
+    if backup:
+        backup_path = make_backup(src, logger=logger)
+        bak_msg = str(backup_path)
+    _batch_emit(progress_callback, "REPLACING_SOURCE",
+                f"Mengganti file sumber '{src.name}' (atomik)…", fctx,
+                processed_rows=total_rows, processed_cells=cells_done)
+    _commit_replacement(tmp_out, src, logger=logger, bak_msg=bak_msg)
+    _log(logger, f"[source_writer][batch] SIMPAN OK — {cells_done} sel hari "
+                 f"+ {totals_updated} TOTAL "
+                 f"({total_rows} baris dalam SATU commit)")
+
+    # ---- FASE 8: VERIFYING (file final di disk — baca ulang & cek) ----
+    _batch_emit(progress_callback, "VERIFYING",
+                f"Memverifikasi hasil di file final '{src.name}'…", fctx,
+                sub=0.0, processed_rows=total_rows,
+                processed_cells=cells_done)
+    _verify_batch_rows(src, sheet_name, row_expect, day_col_map, total_col,
+                       "VERIFIKASI", bak_msg)
+    _batch_emit(progress_callback, "VERIFYING",
+                f"Verifikasi selesai — {cells_done} sel & {totals_updated} "
+                f"TOTAL sesuai permintaan.", fctx, sub=1.0,
+                processed_rows=total_rows, processed_cells=cells_done)
+    _log(logger, "[source_writer][batch] verifikasi post-write OK — semua "
+                 "sel terbaca ulang dgn nilai benar")
+
+    # ---- FASE 9: COMPLETED ----
+    duration = time.perf_counter() - t0
+    _batch_emit(progress_callback, "COMPLETED",
+                f"Selesai: {cells_done} sel + {totals_updated} TOTAL "
+                f"tersimpan & terverifikasi ({duration:.1f}s).", fctx,
+                processed_rows=total_rows, processed_cells=cells_done)
+    return {
+        "ok": True,
+        "sheet": sheet_name,
+        "source": str(src),
+        "rows_written": total_rows,
+        "cells_written": cells_done,
+        "totals_updated": totals_updated,
+        "backup": str(backup_path) if backup_path is not None else "",
+        "changes": changes,
+        "row_results": row_results,
+        "verified": True,
+        "duration_s": duration,
+        "rescue": "",
+    }
+
+
+def _safe_float(raw: str) -> float | None:
+    """Konversi raw <v> str → float; gagal/None → None (jujur, bukan 0)."""
+    try:
+        return float(raw)
+    except (TypeError, ValueError):
+        return None
