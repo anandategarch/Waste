@@ -1,4 +1,4 @@
-"""bench_update_nilai.py — benchmark JALUR LAMA vs TRUE BATCH (v2.22.0).
+"""bench_update_nilai.py — benchmark JALUR LAMA vs TRUE BATCH (v2.22.0/v2.22.1).
 
 Bukan file test pytest (nama tanpa prefix `test_`) — dijalankan manual:
     python tests/bench_update_nilai.py            # full: 50.000 baris
@@ -222,7 +222,7 @@ def main() -> int:
 
     import tempfile
     tmp = Path(tempfile.mkdtemp(prefix="bench_v2220_"))
-    print(f"=== BENCHMARK UPDATE NILAI v2.22.0 (rows={n_rows:,}, "
+    print(f"=== BENCHMARK UPDATE NILAI v2.22.1 (rows={n_rows:,}, "
           f"corr={n_corr}) ===")
     p_old = build_workbook(tmp / "REKAP MENTAH_OLD.xlsx", n_rows)
     p_new = build_workbook(tmp / "REKAP MENTAH_NEW.xlsx", n_rows)

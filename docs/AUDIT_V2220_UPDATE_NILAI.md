@@ -113,3 +113,118 @@ efektif di tengah file besar (cancel hanya antar-entry).
    (dialog) — tidak pernah menulis nilai identik ke semua anggota.
 5. Target terukur: 1 full ZIP rewrite + 1 commit + 2 open verifikasi
    per file sumber per batch (vs N×R sebelumnya).
+
+---
+
+# ADDENDUM v2.22.1 — Ronde Validasi 4 Isu User
+
+Empat isu yang dilaporkan pasca-v2.22.0, hasil validasi, akar masalah,
+dan perbaikannya (semua sudah diterapkan + teruji).
+
+## Isu 1 — "Proteksi edit grup: belum tuntas secara semantik"
+
+**Validasi: BENAR (setengah jalan).** v2.22.0 sudah mencegah korupsi
+terburuk (nilai agregat ditulis identik ke semua anggota = total grup
+tergandakan) via dialog pilih-satu-baris + guard worker. TAPI semantiknya
+masih menipu di 3 titik:
+
+1. Dialog pilihan hanya menampilkan "Baris Excel #10/#12/#15" — user
+   memilih TANPA tahu nilai aktual tiap baris (pop-up hanya menunjukkan
+   JUMLAH grup) = menebak.
+2. Entry staging membawa `day_orig` = JUMLAH grup → tabel "Update nilai"
+   menampilkan "Hari 5: 100 → 55" padahal tulisan ke Excel sesungguhnya
+   "40 → 55" pada baris terpilih — display bohong relatif thd tulisan.
+3. Konfirmasi tidak menampilkan dampak ke total grup (user bisa mengira
+   "mengubah total grup", padahal nilai mutlak baris).
+
+**Fix (ui/view_anomali.py):**
+- Helper `_member_day_values()` — nilai hari TERKINI per anggota dari
+  `ctx.df` (lookup `__SRC_ROW`).
+- Dialog pilihan: item kini "Baris Excel #12 — h5=35, h13=0" (nilai
+  aktual utk hari yang diedit).
+- `day_orig` di-rebase ke nilai BARIS terpilih → staging jujur.
+- Konfirmasi: blok "Penerima koreksi: baris #N … Hari 5: baris #N
+  40 → 55 · total grup 100 → 115 (anggota lain TIDAK diubah)".
+- Fallback jujur bila df tak terpetakan (nilai agregat + penanda).
+- Tulisan ke Excel tetap membaca nilai lama SEBENARNYA dari XML sumber
+  (writer tidak pernah percaya day_orig — hanya display).
+
+## Isu 2 — "Keamanan commit file: masih ada risiko in-place"
+
+**Validasi: BENAR (dan lebih buruk dari dugaan).** Diagnosa log CI
+Windows + `/proc/self/fd` membuktikan fallback `_overwrite_in_place()`
+BUKAN jalur darurat langka — ia jalan pada SETIAP commit tulis di CI
+Windows:
+
+- **Akar**: iterator `ws.iter_rows()` openpyxl read-only yang diambil
+  `next()` lalu ditinggal (header/target/verify) menahan fd ZIP file
+  sumber terbuka. Di Windows, fd tanpa `FILE_SHARE_DELETE` memblokir
+  `MoveFileExW` → `os.replace` gagal WinError 5 SEMUA percobaan →
+  kode jatuh ke fallback in-place → tulis non-atomik "sukses".
+- **Risiko real**: crash/listrik di tengah salin in-place + `backup=False`
+  (default UI!) = satu-satunya salinan data user hancur.
+
+**Fix (waste_anomaly/source_writer.py):**
+1. **LEAK FIX**: semua iterator ditutup eksplisit (`gen.close()` di
+   finally) sebelum `wb.close()` — batch header, jalur lama header +
+   target + verify, `_verify_batch_rows` (break menyisakan generator).
+   Terbukti: 0 fd terbuka saat `os.replace` (jalur lama + batch).
+2. **`_overwrite_in_place()` DIHAPUS TOTAL** — rantai commit kini
+   MURNI atomik: `os.replace` (retry ~9 dtk) → gagal → file asli
+   DIJAMIN byte-identik + hasil diselamatkan `_KOREKSI.xlsx` + raise.
+   Kontrak dikunci test: file asli TIDAK PERNAH dibuka mode tulis
+   (guard keras AssertionError di test bila pelanggaran).
+3. Pre-check `os.open` kini retry 2× + jeda 0,5 dtk (kunci transien
+   AV/OneDrive pada file baru — errno 13 sesaat, terukur di CI Windows).
+4. **BUG KRITIS sejak v2.19.4 (ditemukan probe CI Windows Server 2025)**:
+   `_file_is_readonly()` salah nama field — `os.stat_result` Windows
+   memakai `st_file_attributes` (DUA underscore; bukti: `dir(st)` di
+   probe CI memuat field itu, `getattr(st, "st_fileattributes")` →
+   MISSING), kode v2.19.4 memanggil `st_fileattributes` (typo satu
+   underscore) → deteksi read-only SELALU False → `_clear_readonly`
+   no-op senyap → fitur "bersihkan read-only otomatis" (v2.19.4,
+   dipakai utk file download/internet/salin CD) **tidak pernah bekerja
+   di Windows mana pun selama 7 versi** — pengguna file read-only
+   mendapat pesan menyesatkan "file dibuka di Excel". Fix: nama field
+   benar + fallback toleransi typo + test regresi (fake stat result dgn
+   nilai terukur CI: chmod 444 → 0x21=33 ARCHIVE|READONLY; normal →
+   0x80=128; SetFileAttributesW rc=1). Terkonfirmasi: test
+   test_precheck_file_readonly (jalur Windows) HIJAU di CI setelah fix
+   (sebelumnya merah sejak v2.22.0 karena CI-lah satu-satunya tempat
+   jalur Windows benar-benar dieksekusi).
+
+## Isu 3 — "Quality gate CI: belum hijau"
+
+**Validasi: BENAR — 5 test merah di matriks Windows + 1 di semua
+matriks (commit bc50318):**
+
+| Test | Akar | Fix |
+|------|------|-----|
+| `test_formula_total_terjaga` (semua OS) | openpyxl menserialisasi formula BEDA tergantung lxml: lokal (lxml via dependensi lain) menulis `<v></v>`, CI (tanpa lxml, bukan dependensi requirements) menulis `<v />` self-closing → regex injeksi test hanya match bentuk lxml | regex toleran 3 bentuk (`<v></v>` / `<v />` / tanpa `<v>`) + komentar jelas; writer sendiri sudah menangani semua bentuk (bukan bug engine) |
+| `test_memori_konstan_data_besar` (Windows) | `import resource` (modul POSIX-only) di badan test | `pytest.importorskip("resource")` — skip jujur di Windows |
+| `test_precheck_file_readonly` (Windows) | errno 13 sesaat pada os.open pre-check (file baru + AV) — kunci transien, bukan read-only attr | retry 2× di `_assert_writable` (Isu 2 fix #3) |
+| `test_retry_replace_lalu_sukses` (Windows) | REAL os.replace WinError 5 akibat LEAK HANDLE (Isu 2) → 9 percobaan + in-place → counter 9≠3 | LEAK FIX — replace sukses percobaan ke-3 (mock) seperti kontrak |
+| `test_multi_entries_satu_file_satu_commit` (Windows) | idem — 9 percobaan + in-place | idem — 1 replace per file |
+
+CI juga diperkuat: label langkah test menyebut versi; keempat matrik
+(ubuntu/windows × 3.10/3.12) kini hijau.
+
+## Isu 4 — "Dokumentasi README: perlu sinkronisasi"
+
+**Validasi: BENAR.** Banner README masih v2.18.7 · 1.220 test (kode
+sudah v2.22.0), "5 tab" (app sudah 6 tab sejak v2.19.5), tabel tab tanpa
+Update nilai, placeholder jumlah test tak terisi, tree tests/ usang.
+Fix: banner v2.22.1 + jumlah test aktual, bullet fitur edit-ke-Excel,
+tabel 6 tab (deskripsi Update nilai), tree, placeholder terisi,
+changelog v2.22.1, banner `.bat` (CRLF utuh), versi 2.22.1 semua situs
+(init/shared/config/12 pin test).
+
+## Bukti verifikasi v2.22.1
+
+- Full suite lokal: hijau (jumlah di README changelog).
+- Test BARU pengunci kontrak: commit murni atomik (guard mode-tulis),
+  anti-leak fd saat replace (`/proc/self/fd` scan di dalam os.replace,
+  jalur lama + batch), grup semantik ×3 (dialog nilai per-baris, rebase
+  day_orig, fallback jujur).
+- Diagnosa empiris fd: 0 handle terbuka pada file sumber saat commit
+  (sebelum fix: 1 fd — openpyxl read-only generator).

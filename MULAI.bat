@@ -2,6 +2,12 @@
 setlocal EnableExtensions
 chcp 65001 >nul
 cd /d "%~dp0"
+REM v2.22.0 - Update nilai: TRUE BATCH WRITER (satu file = satu
+REM transaksi) + progres real-time + anti-korupsi grup multi-baris.
+REM v2.22.1 - commit file MURNI ATOMIK: fallback in-place dihapus
+REM (file asli tak pernah ditulis langsung; hasil gagal commit
+REM diselamatkan _KOREKSI.xlsx) + fix leak handle Windows +
+REM edit grup tuntas semantik (nilai lama level baris terpilih).
 
 REM v2.17.0 - Waste Anomaly Detection (5 tab: Pipeline, Anomali, Hari
 REM Mencurigakan, Banding Periode, Follow Up).

@@ -1,15 +1,16 @@
 # Waste Anomaly Detection
 
-**Anomaly workbench** Python + PySide6 (Qt) untuk deteksi anomali waste di cabang resto — replika 1:1 pipeline Power Query M code. Membaca rekap waste bulanan (Excel), menjalankan 14-stage pipeline in-memory, men-skor setiap baris dengan **12 sinyal anomali**, dan menyajikan hasilnya di UI 5 tab interaktif + export Excel 10 sheet.
+**Anomaly workbench** Python + PySide6 (Qt) untuk deteksi anomali waste di cabang resto — replika 1:1 pipeline Power Query M code. Membaca rekap waste bulanan (Excel), menjalankan 14-stage pipeline in-memory, men-skor setiap baris dengan **12 sinyal anomali**, dan menyajikan hasilnya di UI 6 tab interaktif + export Excel 10 sheet.
 
-> Versi **v2.18.7** · 1.220 test (pytest) · CI GitHub Actions (matrix Python × OS) · MIT License
+> Versi **v2.22.1** · 1.391 test (pytest) · CI GitHub Actions (matrix Python × OS) · MIT License
 
 ## Fitur Utama
 
 - **Sekali jalan** — pilih file rekap mentah → pipeline langsung, tanpa file olahan antara
 - **Proses dari Folder** — pindai seluruh folder `.xlsx` (format BJMHAS, nama resto dari nama file), gabung jadi satu dataset
 - **12 sinyal anomali** (S1–S12) + composite score → status Prioritas Tinggi / Potensi Anomali / Perlu Review / Normal
-- **5 tab analisa**: Pipeline · Anomali · Hari Mencurigakan · Banding Periode · Follow Up
+- **6 tab analisa**: Pipeline · Anomali · Hari Mencurigakan · Banding Periode · Follow Up · Update nilai
+- **Edit nilai langsung ke file Excel sumber (REKAP MENTAH)** — ubah angka hari di pop-up detail → tampung di tab Update nilai → *Proses semua* menulis SEKALIGUS per file sumber dalam SATU transaksi atomik (validasi → patch XML → 1× tulis → 1× ganti atomik → verifikasi; TOTAL dihitung ulang, formula terjaga) dengan progres real-time per tahap + tombol Batal yang aman
 - **Drill-down interaktif** — klik-ganda baris (atau Enter) = pop-up detail (ringkasan, chip sinyal, peta nilai per hari 1–31, tombol fokus cabang/item/alasan)
 - **Filter funnel di judul semua kolom tabel** — daftar nilai bercentang + pencarian + Pilih Semua + **klik-ganda nilai = pilih hanya itu** + tombol ◉ Hanya Ini (hasil cari)
 - **Banding multi-bulan** (1 file = 1 bulan; mode 📊 Tipikal = median gabungan ≥2 bulan) — hanya cabang yang ada di **kedua** bulan (resto baru/tutup disembunyikan, jumlahnya dilaporkan)
@@ -61,15 +62,16 @@
 
 Tanpa sheet ini pipeline tetap jalan — sinyal BOM & STATUS tidak terpicu. Pipeline **idempotent**: kolom output lama di file di-drop & dihitung ulang otomatis.
 
-## UI — 5 Tab (urutan alur kerja)
+## UI — 6 Tab (urutan alur kerja)
 
 | Tab | Fungsi |
 |-----|--------|
 | ▶ Pipeline | Entry point: pilih workbook/folder, key akhir, Run/⏹Batal, progres per-stage, log, editor threshold |
-| 🔍 Anomali | Pusat analisa: KPI strip 6 kartu, tabel ter-ranked skor, pop-up detail, % to BOM |
+| 🔍 Anomali | Pusat analisa: KPI strip 6 kartu, tabel ter-ranked skor, pop-up detail (nilai per hari EDITABLE), % to BOM |
 | 📅 Hari Mencurigakan | Bukti per-hari: HARI TERSANGKA, tipikal cabang lain, rasio vs bulan lalu |
 | 📊 Banding Periode | Banding bulan-ke-bulan + mode Tipikal (median ≥2 bulan); hanya cabang yang ada di kedua bulan |
 | ✅ Follow Up | Shortlist baris tercentang ✓ — format rekap, ekspor & impor hasil tindak lanjut |
+| ✎ Update nilai | Staging koreksi (kumpulkan dulu → proses sekaligus): tabel entry, panel progres 8 tahap real-time, live log, ringkasan hasil + lokasi file rescue |
 
 ## 12 Sinyal Anomali (S1–S12)
 
@@ -114,7 +116,7 @@ Waste/
 ├── MULAI.bat / SETUP.bat / BUILD_EXE.bat   ← entry point, install, build exe
 ├── ui_app.py                               ← launcher tipis (pythonw, tanpa CMD)
 ├── ui/                                     ← paket UI PySide6 (13 file):
-│   ├── app.py                              ← MainWindow + 5 tab + Bantuan F1
+│   ├── app.py                              ← MainWindow + 6 tab + Bantuan F1
 │   ├── view_pipeline / view_anomali / view_hari /
 │   │   view_periode / view_followup.py
 │   ├── workers.py                          ← QThread: pipeline/export/history
@@ -131,7 +133,7 @@ Waste/
 │   ├── exporter.py                         ← xlsx writer + mode streaming
 │   ├── schema.py / loader.py / logging_setup.py / frozen.py / utils.py
 │   └── config.json                         ← thresholds + nama sheet (editable)
-├── tests/                                  ← 54 file, 1.210 test pytest
+├── tests/                                  ← 69 file, 1.391 test pytest
 ├── .github/workflows/ci.yml                ← CI matrix Python × OS
 ├── sample_workbook.xlsx                    ← fixture test in-repo
 └── requirements.txt · LICENSE · waste_anomaly.spec
@@ -162,7 +164,7 @@ Edit `waste_anomaly/config.json` → section `thresholds` (mis. `TH_SPIKE`, `STA
 
 ## Testing, CI & Packaging
 
-- **Test:** `python -m pytest tests/ -x -q` — TESTS_FILE_PLACEHOLDER test (golden regression, unit sinyal, UI offscreen, validasi skema, dsb.)
+- **Test:** `python -m pytest tests/ -x -q` — 1.391 test (golden regression, unit sinyal, UI offscreen, validasi skema, dsb.)
 - **CI:** GitHub Actions — lint (ruff) + full suite, matrix Python × OS
 - **EXE standalone:** jalankan `BUILD_EXE.bat` di Windows → `dist/WasteAnomalyDetection.exe` (jalan tanpa Python, config & log tersimpan berdampingan exe)
 
@@ -179,7 +181,9 @@ Edit `waste_anomaly/config.json` → section `thresholds` (mis. `TH_SPIKE`, `STA
 
 ## Changelog
 
-**v2.22.0** — **TRUE BATCH WRITER "Update nilai" + progres real-time + anti-korupsi grup** (audit mendalam: docs/AUDIT_V2220_UPDATE_NILAI.md). **[A] SATU FILE = SATU TRANSAKSI** — `write_day_edits_batch()` baru menggantikan loop `write_day_edits()` per baris di `BatchUpdateWorker`: koreksi dikelompokkan per canonical source path, validasi semua patch + deteksi konflik sel (baris×hari diminta dua nilai beda → GAGAL jujur, bukan silent last-wins) → resolve sheet 1× → patch XML single-pass per baris (splicing, TOTAL hanya baris terdampak, formula `<f>` terjaga) → 1× full ZIP rewrite → verifikasi file sementara → 1× commit atomik (retry→in-place→rescue) → verifikasi final; entry ditandai `done` HANYA setelah verifikasi tuntas. **Benchmark 50rb baris × 10 koreksi: 409s → 58s (7,1×), full rewrite 10→1, commit 10→1, openpyxl opens 20→3** (tests/bench_update_nilai.py; akurasi identik jalur lama). **[B] Progres transparan** — signal stage terstruktur (phase/current_file/file/entry/row/cell counters/percent/message; 11 fase VALIDATING…CANCELLED, throttled 60ms) + panel progres tab Update nilai: progress bar persen nyata, checklist 8 tahap (pending/running/completed/failed/cancelled), counter koreksi/baris/sel, live log, tombol Batal (checkpoint aman — tak memotong os.replace; entry sisa tetap pending), ringkasan hasil + lokasi file rescue. **[C] Anti-korupsi grup multi-baris** — dulu nilai agregat grup ditulis IDENTIK ke SEMUA baris anggota (total grup tergandakan); kini pop-up detail meminta PILIH SATU baris sumber (anggota lain tak disentuh), worker menolak entry multi-baris warisan lama dgn pesan jelas. **[D] Baris sparse didukung** — sel hari kosong di XML DISISIPKAN pada posisi kolom benar (dulu ditolak). **[E] closeEvent gap** — UpdateView kini ber-flag `_running` (worker batch dikumpulkan saat tutup app). API lama `write_day_edits()` tetap utuh (dipakai test/compat); +38 test regresi (test_v2220: batch/akurasi/atomicity/grup/progress/performance-counts); full suite 1387 hijau.
+**v2.22.1** — **Ronde validasi 4 isu user: commit file MURNI ATOMIK + CI hijau 4-matriks + semantik grup tuntas + README sinkron**. **[A] Keamanan commit — fallback in-place DIHAPUS TOTAL** (`_overwrite_in_place()` v2.19.4): commit kini **os.replace (retry ~9 dtk) → rescue `_KOREKSI.xlsx` → raise** — file asli **tidak pernah lagi dibuka mode tulis** (dulu crash di tengah salin in-place + `backup=False` = satu-satunya salinan data user hancur). **[B] Akar WinError 5 CI Windows dibongkar (LEAK HANDLE)**: iterator `iter_rows` openpyxl read-only yang tak habis dikonsumsi menahan fd file sumber terbuka — di Windows handle tanpa `FILE_SHARE_DELETE` memblokir `MoveFileExW` → os.replace gagal 9× → commit jatuh ke fallback berbahaya (terukur via diagnosa `/proc/self/fd` + log CI: semua commit CI Windows memakai jalur in-place!). Fix: SEMUA iterator ditutup eksplisit (`gen.close()` — header/target/verify, jalur lama + batch) + test lock `/proc/self/fd` saat `os.replace`. **[C] CI hijau (5 test merah dibuang akarnya, semua 4 matrik OS×Python)**: (1) formula-total test regex kini toleran serialisasi openpyxl **dengan/tanpa lxml** (`<v></v>` vs `<v />` — lxml bukan dependensi requirements, CI vs lokal beda bentuk XML); (2) test memori `resource` (modul POSIX-only) kini `importorskip` jujur di Windows; (3) pre-check `os.open` kini retry singkat 2× (kunci transien AV/OneDrive — errno 13 sesaat di file baru, terukur di CI Windows); (4) **BUG KRITIS sejak v2.19.4 dibongkar probe CI**: `_file_is_readonly` salah nama field — `os.stat_result` Windows memakai **`st_file_attributes`** (dua underscore; terbukti `dir(st)` di CI), kode memanggil `st_fileattributes` → deteksi read-only TIDAK PERNAH jalan → fitur "bersihkan read-only otomatis" (v2.19.4) **no-op senyap selama 7 versi** — file download/CD read-only ditolak dgn pesan menyesatkan "dibuka di Excel"; kini benar + test regresi nama field + terverifikasi hijau di CI Windows. **[D] Edit grup tuntas SEMANTIK**: dialog pilih baris menampilkan **nilai AKTUAL tiap anggota** utk hari yang diubah (h5=40 dst — bukan lagi menebak), nilai lama entry staging **di-rebase ke nilai BARIS terpilih** (tabel Update nilai menampilkan lama→baru yang benar-benar ditulis: "35 → 55", bukan "100 → 55" menyesatkan), konfirmasi menampilkan **dampak total grup** (baris #12: 40 → 55 · total grup 100 → 115), fallback jujur bila nilai per-baris tak terpetakan. **[E] README sinkron** (banner v2.18.7→v2.22.1 + 6 tab + tabel tab Update nilai + bullet fitur edit-ke-Excel + placeholder jumlah test terisi + changelog) + `.bat` banner + versi 2.22.1 semua situs. +6 test regresi (atomicity murni/guard-no-write-mode/leak-fd/grup×3); full suite 1.391 hijau (45 skip data-real).
+
+**v2.22.0** — **TRUE BATCH WRITER "Update nilai" + progres real-time + anti-korupsi grup** (audit mendalam: docs/AUDIT_V2220_UPDATE_NILAI.md). **[A] SATU FILE = SATU TRANSAKSI** — `write_day_edits_batch()` baru menggantikan loop `write_day_edits()` per baris di `BatchUpdateWorker`: koreksi dikelompokkan per canonical source path, validasi semua patch + deteksi konflik sel (baris×hari diminta dua nilai beda → GAGAL jujur, bukan silent last-wins) → resolve sheet 1× → patch XML single-pass per baris (splicing, TOTAL hanya baris terdampak, formula `<f>` terjaga) → 1× full ZIP rewrite → verifikasi file sementara → 1× commit atomik (retry→in-place→rescue; **v2.22.1: in-place dihapus — murni atomik**) → verifikasi final; entry ditandai `done` HANYA setelah verifikasi tuntas. **Benchmark 50rb baris × 10 koreksi: 409s → 58s (7,1×), full rewrite 10→1, commit 10→1, openpyxl opens 20→3** (tests/bench_update_nilai.py; akurasi identik jalur lama). **[B] Progres transparan** — signal stage terstruktur (phase/current_file/file/entry/row/cell counters/percent/message; 11 fase VALIDATING…CANCELLED, throttled 60ms) + panel progres tab Update nilai: progress bar persen nyata, checklist 8 tahap (pending/running/completed/failed/cancelled), counter koreksi/baris/sel, live log, tombol Batal (checkpoint aman — tak memotong os.replace; entry sisa tetap pending), ringkasan hasil + lokasi file rescue. **[C] Anti-korupsi grup multi-baris** — dulu nilai agregat grup ditulis IDENTIK ke SEMUA baris anggota (total grup tergandakan); kini pop-up detail meminta PILIH SATU baris sumber (anggota lain tak disentuh), worker menolak entry multi-baris warisan lama dgn pesan jelas. **[D] Baris sparse didukung** — sel hari kosong di XML DISISIPKAN pada posisi kolom benar (dulu ditolak). **[E] closeEvent gap** — UpdateView kini ber-flag `_running` (worker batch dikumpulkan saat tutup app). API lama `write_day_edits()` tetap utuh (dipakai test/compat); +38 test regresi (test_v2220: batch/akurasi/atomicity/grup/progress/performance-counts); full suite 1387 hijau.
 
 **v2.21.1** — Deep audit final pasca-grouping keterangan (3 audit paralel: ubah nilai/follow-up/model+funnel): **[A] sort header stabil (KRITIS)** — `model.sort` kini `mergesort` STABLE: klik judul KETERANGAN (kolom pertama + kunci pemisah) dengan sort tak-stabil lama memfragmentasi blok item → tabel DIBANJIRI pemisah palsu (repro 6 ket×40 item×30 resto: ±1.081 pemisah, seharusnya 239); **[B] filter keterangan "(kosong)" pulih lintas-tab** — `_apply_filters` kini mem-normalisasi NaN baris → "" (sama dgn pilihan "(kosong)" funnel; dulu `astype(str)` mengubah NaN jadi teks "nan" → 0 baris di tab Hari/KPI) + mask grup tab Anomali kini FALLBACK-AWARE (pilihan "(kosong)" mencocokkan klaster SUSUT/TRIAL — dulu tab Anomali 0 baris); **[C] tombol "🏷 Fokus alasan ini" dijauhi dari nilai fallback** — grup 1-anggota ber-keterangan = JENIS ("SUSUT"/"TRIAL") memasang filter global yang memmatch 0 baris mentah → tab Hari/KPI kosong; **[D] staging "Update nilai" kini ber-kolom "Keterangan"** — entri beda klaster alasan (Handling vs Cancel Nota vs SUSUT) utk item×resto sama kini TERBEDAKAN (dulu label sama semua) + label entry = keterangan·barang·resto; **[E] pop-up ringkas tak lagi "SUSUT · SUSUT"** (dedup jenis==keterangan). Komentar basi era-join ('A | B', split '|') dibersihkan; tooltip GABUNGAN disegarkan. Follow Up & rantai simpan aman (staging + tulis-balik berbasis nomor baris Excel — tak tersentuh kunci grup). +22 test regresi (test_v2212); full suite 1349 hijau.
 

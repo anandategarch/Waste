@@ -22,6 +22,8 @@ echo  menulis file PySide6 di Python Microsoft Store.
 echo.
 echo  Tekan ENTER untuk mulai install...
 pause >nul
+REM v2.22.1 - versi kode disinkronkan (instalasi dependensi tidak
+REM berubah dari v2.22.0).
 
 cd /d "%~dp0"
 
