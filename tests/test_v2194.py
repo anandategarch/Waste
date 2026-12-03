@@ -110,36 +110,60 @@ class TestSourceWriterRobust:
         assert called["chmod"] is True, "chmod harus dipanggil utk clear attr"
 
     def test_inplace_fallback_menyelamatkan_simpan(self, tmp_path, monkeypatch):
-        """v2.19.4 — os.replace SELALU diblokir (PermissionError) TAPI
-        open(src,'r+b') diizinkan → fallback IN-PLACE sukses: file asli
-        ditimpa penuh + fsync, tmp dibuang, write OK (kasus ACL
-        deny-delete / state AV aneh — replace ditolak, tulis boleh)."""
-        import openpyxl
+        """v2.22.1 — DITULIS ULANG JUJUR (perilaku diganti atas keputusan
+        audit keamanan commit): os.replace SELALU diblokir (PermissionError)
+        TAPI open(src,'r+b') diizinkan — dulu (v2.19.4) fallback IN-PLACE
+        menimpa file asli non-atomik; kini commit MURNI ATOMIK:
+        fallback in-place DIHAPUS TOTAL (crash di tengah salin +
+        backup=False = satu-satunya salinan data user hancur; diagnose
+        CI Windows juga membuktikan jalur in-place nyaris selalu
+        indikasi LEAK HANDLE bug, bukan kondisi lingkungan sah).
+        Perilaku baru: raise SourceWriteError + hasil diselamatkan
+        _KOREKSI.xlsx + file asli DIJAMIN utuh + tmp dibersihkan rescue.
+        (Subjek lama "write tetap sukses via in-place" hilang bersama
+        fitur yg dihapus — alasan tercatat di sini + README v2.22.1 +
+        docs/AUDIT_V2220 addendum.)"""
         import waste_anomaly.source_writer as sw
         p = self._make_sheet(tmp_path)
+        before = p.read_bytes()
         monkeypatch.setattr(sw.time, "sleep", lambda *_a: None)
-        # replace SELALU gagal (kunci permanen pada rename).
+        # replace SELALU gagal — dst==src MAUPUN rename rescue → tmp
+        # dipertahankan sbg file hasil (pola test_replace_permanen).
         monkeypatch.setattr(
             sw.os, "replace",
             lambda *_a: (_ for _ in ()).throw(PermissionError(
                 5, "Access denied (ACL deny-delete)")))
-        # open(src, "r+b") TIDAK diblokir → fallback in-place jalan.
-        res = sw.write_day_edits(str(p), 2, {"3": 55.0}, logger=None,
-                                 backup=False)
-        assert res["ok"], "fallback in-place harus sukses"
-        assert res["cells_written"] == 1
-        # File asli ditimpa: nilai hari-3 sekarang 55.
-        wb = openpyxl.load_workbook(str(p), read_only=True, data_only=True)
-        ws = wb["REKAP MENTAH"]
-        vals = next(ws.iter_rows(min_row=2, max_row=2, values_only=True))
-        wb.close()
-        assert vals[8] == 55, f"hari-3 harus 55 (in-place), dapat {vals[8]}"
-        # tmp dibuang (in-place sukses → unlink tmp).
+        # Guard kontrak: file asli TIDAK BOLEH dibuka mode tulis (jalur
+        # in-place sudah tak ada; bila muncul lagi = regresi).
+        real_open = open
+
+        def no_write_open(path, mode="r", *a, **kw):
+            writable = any(ch in str(mode) for ch in ("+", "w", "a", "x"))
+            if writable and str(path) == str(p):
+                raise AssertionError(
+                    "REGRESI v2.22.1: file asli dibuka mode tulis "
+                    f"({mode!r}) — commit wajib murni atomik.")
+            return real_open(path, mode, *a, **kw)
+
+        monkeypatch.setattr(sw, "open", no_write_open, raising=False)
+        try:
+            sw.write_day_edits(str(p), 2, {"3": 55.0}, logger=None,
+                               backup=False)
+            raised = None
+        except sw.SourceWriteError as e:
+            raised = str(e)
+        assert raised is not None, (
+            "commit murni atomik: replace permanen gagal → harus raise "
+            "(bukan sukses via tulis-langsung)")
+        # File asli DIJAMIN utuh — tak pernah disentuh mode tulis.
+        assert p.read_bytes() == before, (
+            "file asli harus byte-identik (tak pernah ditimpa in-place)")
+        # Hasil koreksi terselamatkan (tmp dipertahankan — rename ke
+        # _KOREKSI ikut diblokir os.replace monkeypatched).
         leftovers = list(tmp_path.glob("*.tmp_write.*"))
-        assert not leftovers, f"tmp tak boleh tersisa: {leftovers}"
-        # Tidak ada file _KOREKSI (in-place sukses → tak perlu rescue).
-        koreksi = list(tmp_path.glob("*_KOREKSI.xlsx"))
-        assert not koreksi
+        assert leftovers, (
+            "file hasil koreksi harus tetap ada utk pemulihan manual "
+            "(rename rescue diblokir → tmp dipertahankan)")
 
     def test_rescue_koreksi_file_dibuat(self, tmp_path, monkeypatch):
         """v2.19.4 — TOTAL gagal (replace dst==src diblokir + open r+b

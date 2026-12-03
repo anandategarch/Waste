@@ -16,9 +16,13 @@ operasi lain yang minta cadangan.
 Modul ini JUJUR & TRANSPARAN (anti silent-error):
   - TIMPA LANGSUNG file asli (permintaan user v2.19.4) — tanpa backup di
     jalur UI default. Aman via rantai: tulis ke tmp → os.replace ATOMIK
-    (file utuh ATAU tmp utuh, tak pernah setengah). Total gagal menimpa
-    → file HASIL koreksi diselamatkan sbg <nama>_KOREKSI.xlsx (siap dibuka
-    Excel) + raise ramah — file asli TETAP utuh (atomik).
+    (file utuh ATAU tmp utuh, tak pernah setengah). v2.22.1: fallback
+    in-place (buka r+b + salin) DIHAPUS TOTAL — commit kini MURNI
+    atomik: replace gagal setelah retry ~9 dtk → file asli DIJAMIN utuh
+    + hasil diselamatkan sbg <nama>_KOREKSI.xlsx + raise ramah. (Dulu
+    fallback in-place menulis file asli NON-atomik; crash/listrik di
+    tengah salin + backup=False = SATU-satunya salinan data user
+    hancur — risiko tak acceptable.)
   - Setiap koreksi di-log eksplisit (file + konsol): siapa, baris Excel
     berapa, kolom hari berapa, nilai lama → nilai baru.
   - Validasi ketat: src_row integer ≥2 (header=row 1), day 1-31, nilai
@@ -28,8 +32,13 @@ Modul ini JUJUR & TRANSPARAN (anti silent-error):
     (tulisan gagal diam-diam).
   - File terkunci (dibuka di Excel / read-only attr / AV scan) → error
     jelas, bukan crash. v2.19.4: pre-check bersihkan atribut read-only
-    Windows dulu + retry backoff panjang (~9 dtk utk AV scan file 9MB) +
-    fallback in-place (replace diblokir, tulis boleh).
+    Windows dulu + retry backoff panjang (~9 dtk utk AV scan file 9MB).
+    v2.22.1: pre-check os.open pun retry singkat (kunci transien AV /
+    OneDrive) + v2.22.1 fix LEAK HANDLE: iterator openpyxl read-only
+    yang tak habis dikonsumsi menahan fd file sumber terbuka →
+    os.replace DIBLOKIR di Windows (WinError 5, handle tanpa
+    FILE_SHARE_DELETE) → commit jatuh ke fallback berbahaya. Semua
+    iterator kini ditutup eksplisit sebelum commit.
   - TOTAL (kolom 42) dihitung ulang = sum hari 1-31 supaya file tetap
     konsisten (TOTAL ≠ sum hari = korupsi data senyap).
 
@@ -116,30 +125,47 @@ def _assert_writable(src: Path,
     jalur os.replace asli tetap jadi sumber kebenaran terakhir.
     """
     # v2.19.4 — read-only attr Windows dibersihkan otomatis (no-op POSIX).
+    # v2.22.1 — RETRY SINGKAT (2 percobaan, jeda 0,5 dtk): kunci TRANSIEN
+    # (AV baru memegang file hasil wb.save / OneDrive sync) bisa menolak
+    # os.open SESAT lalu lepas — terukur di CI Windows (errno 13 pada file
+    # yang barusan dibuat). Kedua percobaan bersihkan read-only ulang
+    # (attr bisa terpasang terlambat). Kunci PERMANEN (Excel terbuka)
+    # tetap gagal cepat dgn pesan ramah yang sama.
     _clear_readonly(src, logger=logger)
-    try:
-        fd = os.open(str(src), os.O_RDWR | getattr(os, "O_BINARY", 0))
-    except PermissionError as exc:
-        _log(logger, f"[source_writer] PRE-CHECK: file terkunci: {exc}")
-        raise SourceWriteError(
-            f"File '{src.name}' sedang TERKUNI — tidak bisa ditulis.\n"
-            "Kemungkinan: (1) masih DIBUKA di Excel — paling sering; "
-            "(2) sedang disinkronkan OneDrive / discan antivirus.\n"
-            "Solusi: TUTUP dulu file-nya (Excel: File → Close, atau keluar "
-            "Excel), lalu klik \"Simpan koreksi\" ulang.\n"
-            "(File asli TIDAK tersentuh — pengecekan ini jalan sebelum "
-            "penulisan.)") from exc
-    except OSError:
-        return
-    else:
-        os.close(fd)
+    last_perm: PermissionError | None = None
+    for attempt in range(2):
+        try:
+            fd = os.open(str(src), os.O_RDWR | getattr(os, "O_BINARY", 0))
+        except PermissionError as exc:
+            last_perm = exc
+            _log(logger, f"[source_writer] PRE-CHECK: percobaan "
+                         f"{attempt + 1}/2 ditolak: {exc}")
+            if attempt == 0:
+                _clear_readonly(src, logger=logger)
+                time.sleep(0.5)
+            continue
+        except OSError:
+            return
+        else:
+            os.close(fd)
+            return
+    _log(logger, f"[source_writer] PRE-CHECK: file terkunci: {last_perm}")
+    raise SourceWriteError(
+        f"File '{src.name}' sedang TERKUNI — tidak bisa ditulis.\n"
+        "Kemungkinan: (1) masih DIBUKA di Excel — paling sering; "
+        "(2) sedang disinkronkan OneDrive / discan antivirus.\n"
+        "Solusi: TUTUP dulu file-nya (Excel: File → Close, atau keluar "
+        "Excel), lalu klik \"Simpan koreksi\" ulang.\n"
+        "(File asli TIDAK tersentuh — pengecekan ini jalan sebelum "
+        "penulisan.)") from last_perm
 
 
 # v2.19.4 — RETRY backoff panjang utk os.replace. File besar (9MB) +
 # Windows Defender real-time scan bisa pegang handle detik-detikan saat
 # tmp baru ditulis → 4×0,4 dtk (v2.19.3) tak cukup. 8 jeda naik
 # (0,3→2,0 dtk) = ~9 dtk jendela total; kunci PERMANEN (Excel terbuka)
-# tak akan lepas → fallback in-place / rescue (lihat bawah).
+# tak akan lepas → rescue _KOREKSI + raise (v2.22.1: fallback
+# in-place DIHAPUS — commit murni atomik; lihat _commit_replacement).
 _REPLACE_RETRY_DELAYS: tuple[float, ...] = (
     0.3, 0.5, 0.7, 1.0, 1.0, 1.5, 2.0, 2.0,
 )
@@ -148,13 +174,24 @@ _REPLACE_RETRY_DELAYS: tuple[float, ...] = (
 def _file_is_readonly(src: Path) -> bool:
     """v2.19.4 — deteksi atribut READ-ONLY Windows (sebab umum WinError 5
     yang BUKAN kunci Excel — file download/internet/salin CD punya flag
-    read-only). POSIX: st_fileattributes tak ada → False (chmod-perm
+    read-only). POSIX: st_file_attributes tak ada → False (chmod-perm
     ditangani jalur OSError biasa)."""
     try:
         st = os.stat(str(src))
     except OSError:
         return False
-    attrs = getattr(st, "st_fileattributes", 0)
+    # v2.22.1 BUG FIX (KRITIS, empiris CI Windows Server 2025): nama field
+    # os.stat_result yang benar = st_file_attributes (DUA underscore).
+    # Sejak v2.19.4 kode memanggil "st_fileattributes" (satu underscore)
+    # → getattr selalu default 0 → deteksi read-only TIDAK PERNAH
+    # jalan → _clear_readonly no-op senyap → fitur "bersihkan
+    # read-only otomatis" tak pernah bekerja di Windows (file read-only
+    # ditolak dgn pesan menyesatkan "dibuka di Excel"). Bukti probe CI:
+    # dir(st) memuat st_file_attributes; chmod 444 → nilai 33
+    # (ARCHIVE|READONLY); chmod 600 → 128 (NORMAL) + os.open sukses.
+    attrs = getattr(st, "st_file_attributes", None)
+    if attrs is None:
+        attrs = getattr(st, "st_fileattributes", 0)  # toleransi typo lama
     return bool(attrs & getattr(stat, "FILE_ATTRIBUTE_READONLY", 0x1))
 
 
@@ -162,7 +199,10 @@ def _clear_readonly(src: Path,
                     logger: Callable[[str], None] | None = None) -> bool:
     """v2.19.4 — bersihkan atribut READ-ONLY Windows (PermissionError di
     os.open utk file ber-flag read-only). Return True bila dibersihkan.
-    POSIX no-op (st_fileattributes tak ada)."""
+    POSIX no-op (st_file_attributes tak ada). v2.22.1: kini BENAR-BENAR
+    bekerja — sejak v2.19.4 deteksi di _file_is_readonly salah nama
+    field (st_fileattributes, satu underscore) → fungsi ini no-op
+    senyap selama itu; fix nama field (lihat docstring sana)."""
     if not _file_is_readonly(src):
         return False
     try:
@@ -174,35 +214,6 @@ def _clear_readonly(src: Path,
     _log(logger, "[source_writer] atribut READ-ONLY dihapus otomatis "
                  "(file download/salin punya flag read-only).")
     return True
-
-
-def _overwrite_in_place(tmp_out: Path, src: Path,
-                        logger: Callable[[str], None] | None = None) -> None:
-    """v2.19.4 — FALLBACK saat os.replace diblokir tapi tulis-file
-    diizinkan: buka file asli mode 'r+b', stream-salin isi tmp ke
-    dalamnya, truncate sisa, flush + fsync. Lalu hapus tmp.
-
-    NON-atomik (vs os.replace) — crash/listrik di tengah salin = file
-    asli rusak. Tapi replace sudah gagal; ini jalur terakhir sebelum
-    menyerah. fsync + truncate meminimalkan jendela kerentanan.
-
-    Raise OSError bila open-tulis ditolak (file terkunci Excel —
-    penanganan rescue di pemanggil).
-    """
-    chunk = 1024 * 1024  # 1 MB — buffer besar utk file 9MB (1 pass)
-    with open(src, "r+b") as dst_f, open(tmp_out, "rb") as src_f:
-        shutil.copyfileobj(src_f, dst_f, chunk)
-        dst_f.truncate()
-        dst_f.flush()
-        os.fsync(dst_f.fileno())
-    try:
-        tmp_out.unlink(missing_ok=True)
-    except OSError as exc:
-        _log(logger, f"[source_writer] tmp sisa (unlink gagal, abaikan): "
-                     f"{exc}")
-    _log(logger, "[source_writer] FALLBACK in-place sukses (replace "
-                 "diblokir tapi tulis langsung berhasil — file asli "
-                 "ditimpa penuh + fsync).")
 
 
 def _rescue_result_file(tmp_out: Path, src: Path,
@@ -480,11 +491,22 @@ def _write_zip_replaced_sheet(source_path: Path,
 def _commit_replacement(tmp_out: Path, src: Path,
                         logger: Callable[[str], None] | None = None,
                         bak_msg: str = "") -> None:
-    """v2.22.0 — commit tmp → file asli: retry os.replace → fallback
-    in-place → rescue _KOREKSI (logika IDENTIK v2.19.3/v2.19.4 yang dulu
-    inline di write_day_edits; diekstrak supaya dipakai JALUR LAMA
-    (write_day_edits) dan JALUR BATCH (write_day_edits_batch) — satu
-    sumber kebenaran commit).
+    """v2.22.1 — commit tmp → file asli: MURNI ATOMIK.
+
+    Rantai: os.replace (retry backoff ~9 dtk utk kunci transien AV /
+    OneDrive / Excel baru ditutup) → bila MASIH gagal: file asli DIJAMIN
+    utuh (tak pernah dibuka utk tulis) + hasil koreksi diselamatkan sbg
+    <nama>_KOREKSI.xlsx + raise SourceWriteError ramah.
+
+    v2.22.1 (permintaan audit keamanan commit): FALLBACK IN-PLACE
+    (buka r+b + salin, v2.19.4) DIHAPUS. Alasan: (1) in-place NON-atomik
+    — crash/listrik di tengah salin + backup=False (default UI) =
+    satu-satunya salinan data user hancur; (2) penyebab umum replace
+    gagal di Windows bukan ACL eksotis melainkan LEAK HANDLE baca pada
+    file sumber (iterator openpyxl read-only tak habis — fixed: semua
+    iterator ditutup eksplisit sebelum commit), jadi jalur in-place
+    nyaris selalu indikasi BUG, bukan kondisi lingkungan sah; (3) file
+    rescue _KOREKSI.xlsx memberi jalur pemulihan manual yang jujur.
 
     Dipanggil SETELAH file tmp berisi hasil koreksi lengkap + TERVERIFIKASI.
     Raise SourceWriteError bila total gagal (file asli tetap utuh + file
@@ -495,10 +517,8 @@ def _commit_replacement(tmp_out: Path, src: Path,
     # tmp utuh, tak pernah setengah (anti hancur data senyap).
     # v2.19.3 — RETRY utk kunci transien (AV scan / OneDrive / Excel
     # baru ditutup). v2.19.4 — backoff LEBIH PANJANG (file 9MB + AV
-    # Defender bisa pegang handle detik-detikan) + FALLBACK in-place
-    # (replace diblokir tapi tulis boleh: ACL deny-delete / atribut
-    # aneh) + rescue <nama>_KOREKSI.xlsx bila TOTAL gagal (file hasil
-    # tetap terbuka Excel — beda dgn .tmp_write.PID tak dikenal Windows).
+    # Defender bisa pegang handle detik-detikan). v2.22.1 — fallback
+    # in-place DIHAPUS (lihat docstring).
     attempts = len(_REPLACE_RETRY_DELAYS) + 1
     last_perm: PermissionError | None = None
     for attempt in range(attempts):
@@ -513,30 +533,27 @@ def _commit_replacement(tmp_out: Path, src: Path,
             if attempt < len(_REPLACE_RETRY_DELAYS):
                 time.sleep(_REPLACE_RETRY_DELAYS[attempt])
     if last_perm is not None:
-        # v2.19.4 — FALLBACK: timpa file asli IN-PLACE (buka r+b + salin
-        # tmp + truncate + fsync). Berguna saat os.replace diblokir tapi
-        # open-tulis diizinkan (ACL deny-delete; beberapa state AV).
-        try:
-            _overwrite_in_place(tmp_out, src, logger=logger)
-            last_perm = None
-        except OSError as ip_exc:
-            _log(logger, f"[source_writer] fallback in-place gagal: {ip_exc}")
-            recovery = _rescue_result_file(tmp_out, src, logger=logger)
-            is_rescue = ("_KOREKSI" in recovery.name
-                         and recovery.suffix == src.suffix)
-            raise SourceWriteError(
-                f"Gagal menimpa file asli dgn hasil tulis: {last_perm}\n"
-                f"Umumnya: file '{src.name}' sedang DIBUKA di Excel/program "
-                f"lain (mengunci file). TUTUP dulu (Excel: File → Close / "
-                f"keluar Excel), lalu klik \"Simpan koreksi\" ulang.\n"
-                f"File HASIL (sudah berisi koreksi) aman tersimpan di:\n"
-                f"  {recovery}\n"
-                + ("— sudah diberi nama _KOREKSI.xlsx: bisa langsung dibuka "
-                   "di Excel, atau rename menggantikan file asli setelah "
-                   "Excel ditutup.\n" if is_rescue else
-                   "— bisa ditukar manual (rename) bila perlu.\n")
-                + f"File asli TIDAK berubah. Backup: {bak_msg}."
-            ) from ip_exc
+        # v2.22.1 — TIDAK ada jalur tulis-file-asli langsung lagi:
+        # file asli DIJAMIN byte-identik (tak pernah dibuka mode tulis).
+        # Selamatkan hasil koreksi ke <nama>_KOREKSI.xlsx utk pulih
+        # manual (siap dibuka Excel / rename menggantikan asli).
+        recovery = _rescue_result_file(tmp_out, src, logger=logger)
+        is_rescue = ("_KOREKSI" in recovery.name
+                     and recovery.suffix == src.suffix)
+        raise SourceWriteError(
+            f"Gagal menimpa file asli dgn hasil tulis: {last_perm}\n"
+            f"Umumnya: file '{src.name}' sedang DIBUKA di Excel/program "
+            f"lain (mengunci file). TUTUP dulu (Excel: File → Close / "
+            f"keluar Excel), lalu klik \"Simpan koreksi\" ulang.\n"
+            f"File HASIL (sudah berisi koreksi + TERVERIFIKASI) aman "
+            f"tersimpan di:\n  {recovery}\n"
+            + ("— sudah diberi nama _KOREKSI.xlsx: bisa langsung dibuka "
+               "di Excel, atau rename menggantikan file asli setelah "
+               "Excel ditutup.\n" if is_rescue else
+               "— bisa ditukar manual (rename) bila perlu.\n")
+            + f"File asli TIDAK berubah (commit murni atomik — file asli "
+              f"tak pernah dibuka utk ditulis langsung). "
+              f"Backup: {bak_msg}.") from last_perm
 
 
 def write_day_edits(
@@ -675,6 +692,11 @@ def write_day_edits(
         except StopIteration:
             raise SourceWriteError(
                 f"Sheet '{sheet_name}' kosong — tak ada baris header")
+        finally:
+            # v2.22.1 — LEAK FIX: generator openpyxl read-only yang tak
+            # habis dikonsumsi menahan fd ZIP terbuka → os.replace
+            # DIBLOKIR di Windows (WinError 5, tanpa FILE_SHARE_DELETE).
+            header_row.close()
         # Map hari + total dari header.
         # v2.18.0 audit (L-5): duplikat header hari ("1" & "1.1") —
         # dulu assignment terus menimpa (LAST wins) padahal pipeline
@@ -703,6 +725,8 @@ def write_day_edits(
             raise SourceWriteError(
                 f"src_row {src_row_i} tak ada di sheet (baris kosong/melebihi "
                 f"max_row).")
+        finally:
+            target_row_iter.close()  # v2.22.1 — LEAK FIX (lihat header_row)
         # Ekstrak old values
         for day_s, xl_col in day_col_map.items():
             if xl_col - 1 < len(target_vals):
@@ -838,9 +862,10 @@ def write_day_edits(
         except OSError:
             pass
         raise
-    # Ganti file asli dgn tmp — v2.22.0: logika commit (retry → fallback
-    # in-place → rescue) diekstrak ke _commit_replacement (dipakai bersama
-    # jalur batch write_day_edits_batch); perilaku IDENTIK v2.19.3/v2.19.4.
+    # Ganti file asli dgn tmp — v2.22.0: logika commit diekstrak ke
+    # _commit_replacement (dipakai bersama jalur batch
+    # write_day_edits_batch); v2.22.1: rantai MURNI atomik (retry →
+    # rescue — fallback in-place dihapus).
     _commit_replacement(tmp_out, src, logger=logger, bak_msg=bak_msg)
     _log(logger, f"[source_writer] SIMPAN OK (via XML) — {cells_written} sel "
                  f"hari + TOTAL {'diupdate' if total_updated else 'tidak ada'}")
@@ -862,6 +887,8 @@ def write_day_edits(
             raise SourceWriteError(
                 f"VERIFIKASI GAGAL: baris {src_row_i} tak terbaca ulang. "
                 f"Backup: {bak_msg}.")
+        finally:
+            vrow.close()  # v2.22.1 — LEAK FIX (fd menahan file baru)
         for ch in changes:
             xl_col = ch["xl_col"]
             got = v_vals[xl_col - 1] if xl_col - 1 < len(v_vals) else None
@@ -925,13 +952,15 @@ def write_day_edits(
 #   4. Patch XML single-pass per baris (splicing) — TOTAL dihitung
 #      ulang HANYA utk baris terdampak; formula <f> dipertahankan.
 #   5. SATU full ZIP rewrite (tmp) → verifikasi tmp → SATU commit
-#      os.replace (retry → in-place → rescue) → verifikasi final.
+#      os.replace (retry → rescue; v2.22.1 murni atomik — tanpa
+#      fallback in-place) → verifikasi final.
 #
 # Kontrak transaksi (anti sebagian-tulis):
 #   - Validasi/patch/build gagal → file asli TIDAK tersentuh (tmp
 #     dibersihkan; TIDAK ada commit parsial).
 #   - Commit gagal → file asli utuh + hasil diselamatkan ke
-#     <nama>_KOREKSI.xlsx (pola v2.19.4).
+#     <nama>_KOREKSI.xlsx (v2.22.1: commit murni atomik — file asli
+#     tak pernah dibuka utk tulis langsung).
 #   - Verifikasi gagal → raise (pemanggil TIDAK menandai sukses).
 #
 # Progress: payload dict terstruktur per fase (phase/counter/percent)
@@ -1172,11 +1201,19 @@ def _verify_batch_rows(path: Path, sheet_name: str,
         want_rows = set(row_expect)
         max_want = max(want_rows)
         got: dict[int, tuple] = {}
-        for i, vals in enumerate(ws.iter_rows(values_only=True), start=1):
-            if i in want_rows:
-                got[i] = vals
-            if i >= max_want:
-                break
+        # v2.22.1 — LEAK FIX: break meninggalkan generator terbuka →
+        # fd file terbuka (blokir os.replace Windows bila verifikasi ini
+        # jalan pada file yang akan di-commit berikutnya). Kumpulkan
+        # generator + tutup eksplisit di finally.
+        row_iter = ws.iter_rows(values_only=True)
+        try:
+            for i, vals in enumerate(row_iter, start=1):
+                if i in want_rows:
+                    got[i] = vals
+                if i >= max_want:
+                    break
+        finally:
+            row_iter.close()
         for r in sorted(row_expect):
             exp = row_expect[r]
             vals = got.get(r)
@@ -1395,6 +1432,11 @@ def write_day_edits_batch(
         except StopIteration:
             raise SourceWriteError(
                 f"Sheet '{sheet_name}' kosong — tak ada baris header")
+        finally:
+            # v2.22.1 — LEAK FIX: generator tak habis = fd ZIP terbuka
+            # sampai GC → os.replace tmp→src DIBLOKIR di Windows
+            # (WinError 5) → commit gagal palsu + file rescue sia-sia.
+            header_iter.close()
         for ci, hv in enumerate(header_vals, start=1):
             if hv is None:
                 continue

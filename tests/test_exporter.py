@@ -148,8 +148,15 @@ class TestExporterStreamingMode:
 
     def test_memori_konstan_data_besar(self, tmp_path):
         """Smoke test skala: 60k baris (di atas threshold normal default) —
-        sebelumnya mustahil (OOM ~1.8 GB); mode streaming harus selesai."""
-        import resource
+        sebelumnya mustahil (OOM ~1.8 GB); mode streaming harus selesai.
+
+        v2.22.1 CI FIX: modul `resource` hanya ada di POSIX (Windows CI:
+        ModuleNotFoundError → suite merah di 2 matriks Windows).
+        importorskip = skip jujur di Windows; pengukuran RSS tetap jalan
+        di Linux/macOS (tempat modul tersedia)."""
+        resource = pytest.importorskip(
+            "resource", reason="modul resource hanya POSIX — skip jujur "
+            "di Windows (CI); streaming diuji penuh di matriks Linux.")
         import time
 
         n = 60_000

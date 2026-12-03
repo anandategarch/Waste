@@ -340,6 +340,40 @@ class TestSourceWriterLock:
                               backup=False)
         assert res["ok"] and res["cells_written"] == 1
 
+    def test_file_is_readonly_field_name_benar(self, monkeypatch):
+        """v2.22.1 — REGRESI NAMA FIELD (bug sejak v2.19.4): os.stat_result
+        Windows memakai st_file_attributes (DUA underscore, terbukti
+        dir(st) di CI Windows Server 2025). v2.19.4–v2.22.0 memanggil
+        'st_fileattributes' (typo satu underscore) → getattr default 0
+        → deteksi read-only TIDAK PERNAH jalan → _clear_readonly no-op
+        senyap → fitur 'bersihkan read-only otomatis' tak pernah bekerja
+        di Windows (file download/CD read-only ditolak dgn pesan
+        menyesatkan 'dibuka di Excel'). Test pakai fake stat result
+        (nilai terukur CI: chmod 444 → 0x21=33; normal → 0x80=128)."""
+        from pathlib import Path
+        import waste_anomaly.source_writer as sw
+
+        class FakeStat:
+            def __init__(self, file_attributes):
+                self.st_file_attributes = file_attributes
+
+        # 0x21 = ARCHIVE|READONLY (file read-only) → True
+        monkeypatch.setattr(sw.os, "stat", lambda p: FakeStat(33))
+        assert sw._file_is_readonly(Path("X.xlsx")) is True
+        # 0x80 = FILE_ATTRIBUTE_NORMAL (file biasa) → False
+        monkeypatch.setattr(sw.os, "stat", lambda p: FakeStat(128))
+        assert sw._file_is_readonly(Path("X.xlsx")) is False
+        # 0x20 = ARCHIVE saja → False
+        monkeypatch.setattr(sw.os, "stat", lambda p: FakeStat(32))
+        assert sw._file_is_readonly(Path("X.xlsx")) is False
+        # Toleransi typo lama: objek hanya punya 'st_fileattributes'
+        # (tak pernah ada di CPython — defensif) → fallback jalan.
+        class TypoStat:
+            st_fileattributes = 33
+
+        monkeypatch.setattr(sw.os, "stat", lambda p: TypoStat())
+        assert sw._file_is_readonly(Path("X.xlsx")) is True
+
     def test_retry_replace_lalu_sukses(self, tmp_path, monkeypatch):
         """os.replace gagal PermissionError 2× (kunci transien antivirus)
         lalu sukses di percobaan ke-3 → tulis TETAP sukses (retry efektif);
@@ -364,11 +398,13 @@ class TestSourceWriterLock:
         assert calls["n"] == 3  # 2 gagal + 1 sukses
 
     def test_replace_permanen_pesan_ramah(self, tmp_path, monkeypatch):
-        """os.replace SELALU PermissionError + open(src,'r+b') juga diblokir
-        (file dibuka Excel — kunci permanen, v2.19.4 fallback in-place juga
-        gagal) → SourceWriteError menyebut 'DIBUKA di Excel' + lokasi file
-        pemulihan (tmp_write — rename ke _KOREKSI juga diblokir karena
-        os.replace monkeypatched selalu gagal); file asli TIDAK berubah."""
+        """v2.22.1 — os.replace SELALU PermissionError (file dibuka Excel
+        — kunci permanen) → SourceWriteError menyebut 'DIBUKA di Excel' +
+        lokasi file pemulihan (rename ke _KOREKSI juga diblokir karena
+        os.replace monkeypatched selalu gagal → tmp_write dipertahankan);
+        file asli TIDAK berubah — fallback in-place sudah DIHAPUS total
+        (v2.22.1: commit murni atomik; file asli tak pernah dibuka utk
+        ditulis langsung)."""
         import openpyxl
         import waste_anomaly.source_writer as sw
         p = self._make_sheet(tmp_path)
@@ -377,12 +413,15 @@ class TestSourceWriterLock:
             sw.os, "replace",
             lambda *_a: (_ for _ in ()).throw(PermissionError(
                 5, "Access is denied (simulasi Excel terbuka)")))
-        # v2.19.4 — blok fallback in-place: open(src, "r+b") diblokir.
-        # Mode "rb"/"r" tetap lolos (openpyxl/zipfile baca tmp + verifikasi).
+        # v2.22.1 — guard KONTRAK: file asli tidak boleh dibuka mode tulis
+        # (jalur in-place sudah tak ada; bila muncul lagi = regresi).
         real_open = open
         def blocked_open(path, mode="r", *a, **kw):
-            if "r+b" in mode and str(path) == str(p):
-                raise PermissionError(5, "Access denied (Excel terbuka)")
+            writable = any(ch in str(mode) for ch in ("+", "w", "a", "x"))
+            if writable and str(path) == str(p):
+                raise AssertionError(
+                    "REGRESI v2.22.1: file asli dibuka mode tulis "
+                    f"({mode!r}) — fallback in-place harus tetap terhapus.")
             return real_open(path, mode, *a, **kw)
         monkeypatch.setattr(sw, "open", blocked_open, raising=False)
         try:

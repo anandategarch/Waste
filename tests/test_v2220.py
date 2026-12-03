@@ -462,11 +462,20 @@ class TestWorkbookAccuracy:
         # Sisipkan cached <v> manual ke XML (openpyxl tak menulis cache).
         with zipfile.ZipFile(p) as zf:
             xml = zf.read("xl/worksheets/sheet1.xml").decode()
-        # openpyxl menulis formula dgn <v></v> KOSONG (tanpa cache) —
-        # sisipkan cached value 310 (pola file riil hasil Excel).
+        # v2.22.1 CI FIX: serialisasi formula openpyxl TERGANTUNG pada
+        # ketersediaan lxml (bukan bagian requirements.txt!):
+        #   + lxml  : lxml_write_cell  → <f>…</f><v></v>
+        #   - lxml  : etree_write_cell → <f>…</f><v />   (self-closing!)
+        # Lokal (lxml terpasang via dependensi lain) vs CI (tanpa lxml)
+        # menghasilkan XML BEDA — regex lama `<v>[^<]*</v>` hanya match
+        # bentuk lxml → assert gagal di 4 matriks CI padahal engine
+        # benar (writer sendiri sudah menangani kedua bentuk, lihat
+        # _replace_cell_v_xml v_pat). Kini injeksi test toleran terhadap
+        # <v/>, <v></v>, maupun TANPA <v> sama sekali.
         import re as _re
         xml, n_sub = _re.subn(
-            r'(<c r="AI2"><f>SUM\(D2:AH2\)</f>)<v>[^<]*</v>',
+            r'(<c r="AI2"(?:[^>/]*)?><f>SUM\(D2:AH2\)</f>)'
+            r'(?:<v\s*/>|<v>[^<]*</v>)?',
             r'\g<1><v>310</v>', xml)
         assert n_sub == 1, "formula AI2 harus ada di XML sumber"
         tmpzip = p.with_suffix(".rebuild.xlsx")
@@ -602,8 +611,14 @@ class TestAtomicity:
 
     def test_gagal_replace_file_utuh_rescue_tersedia(self, tmp_path,
                                                      monkeypatch):
-        """os.replace diblokir + open r+b diblokir (Excel pegang file) →
-        file asli utuh + hasil diselamatkan sbg _KOREKSI.xlsx."""
+        """v2.22.1 — os.replace diblokir permanen (Excel pegang file) →
+        file asli utuh + hasil diselamatkan sbg _KOREKSI.xlsx.
+
+        LOCK KONTRAK BARU: file asli TIDAK PERNAH dibuka mode tulis
+        (r+/w+/r+b) — fallback in-place DIHAPUS v2.22.1 (crash di tengah
+        salin + backup=False = satu-satunya salinan user hancur). Bila
+        kode mencoba membuka file asli utk ditulis, test ini GAGAL
+        (bukan sekadar diizinkan lalu lolos)."""
         import waste_anomaly.source_writer as sw
         p = _make_workbook(tmp_path, n_rows=3)
         before = p.read_bytes()
@@ -618,13 +633,19 @@ class TestAtomicity:
         monkeypatch.setattr(sw.os, "replace", selective_replace)
         real_open = open
 
-        def blocked_open(path, mode="r", *a, **kw):
-            if "r+b" in mode and str(path) == str(p):
-                raise PermissionError(5, "Excel terbuka (r+b ditolak)")
+        def no_write_open(path, mode="r", *a, **kw):
+            # v2.22.1 — guard keras: mode tulis pada file ASLI = pelanggaran
+            # kontrak commit atomik murni (fallback in-place terhapus).
+            writable = any(ch in str(mode) for ch in ("+", "w", "a", "x"))
+            if writable and str(path) == str(p):
+                raise AssertionError(
+                    "PELANGGARAN KONTRAK v2.22.1: file asli dibuka mode "
+                    f"tulis ({mode!r}) — commit wajib murni atomik "
+                    "(os.replace), tanpa fallback in-place.")
             return real_open(path, mode, *a, **kw)
 
         import builtins
-        monkeypatch.setattr(builtins, "open", blocked_open)
+        monkeypatch.setattr(builtins, "open", no_write_open)
         with pytest.raises(sw.SourceWriteError, match="_KOREKSI"):
             sw.write_day_edits_batch(p, [{"src_row": 2, "day_edits":
                                           {"5": 55.0}}])
@@ -634,6 +655,54 @@ class TestAtomicity:
         # Rescue berisi hasil koreksi (day5=55).
         rows = _read_sheet(rescue[0])
         assert rows[1][10] == 55
+
+    def test_commit_tanpa_handle_terbuka_pada_file_sumber(
+            self, tmp_path, monkeypatch):
+        """v2.22.1 — ANTI WinError 5 (CI Windows): SEMUA handle baca pada
+        file sumber HARUS tertutup saat os.replace berjalan.
+
+        Akar masalah (diagnosa /proc/self/fd + log CI Windows): iterator
+        openpyxl read-only yang tak habis dikonsumsi menahan fd file
+        sumber terbuka. Di Windows, handle tanpa FILE_SHARE_DEletE
+        memblokir MoveFileExW → os.replace gagal 9× (WinError 5)
+        → commit jatuh ke fallback in-place berbahaya (v2.22.0). Fix:
+        semua iterator ditutup eksplisit (gen.close()).
+
+        Test ini menscan /proc/self/fd SAAT os.replace dipanggil (jalur
+        lama write_day_edits + jalur batch) — hanya POSIX punya /proc;
+        Windows di-lock lewat perilaku (replace sukses = tak ada
+        handle)."""
+        import waste_anomaly.source_writer as sw
+        if not os.path.isdir("/proc/self/fd"):
+            pytest.skip("/proc/self/fd tak tersedia (non-POSIX)")
+        p = _make_workbook(tmp_path, n_rows=3)
+        leaks_at_replace: list[str] = []
+        real_replace = os.replace
+
+        def spy_replace(a, b):
+            for fd in os.listdir("/proc/self/fd"):
+                try:
+                    tgt = os.readlink(f"/proc/self/fd/{fd}")
+                except OSError:
+                    continue
+                if str(p) in tgt:
+                    leaks_at_replace.append(f"fd={fd} -> {tgt}")
+            return real_replace(a, b)
+
+        monkeypatch.setattr(sw.os, "replace", spy_replace)
+        # Jalur BATCH
+        res = sw.write_day_edits_batch(p, [{"src_row": 2,
+                                            "day_edits": {"5": 55.0}}])
+        assert res["ok"]
+        assert not leaks_at_replace, (
+            "v2.22.1 LEAK: handle masih terbuka saat os.replace (blokir "
+            "Windows WinError 5): " + "; ".join(leaks_at_replace))
+        # Jalur LAMA
+        leaks_at_replace.clear()
+        res2 = sw.write_day_edits(str(p), 3, {"6": 66.0})
+        assert res2["ok"]
+        assert not leaks_at_replace, (
+            "v2.22.1 LEAK (jalur lama): " + "; ".join(leaks_at_replace))
 
     def test_gagal_verifikasi_tmp_tidak_dicommit(self, tmp_path,
                                                  monkeypatch):
