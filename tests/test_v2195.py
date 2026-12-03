@@ -225,27 +225,34 @@ class TestBatchUpdateWorker:
         assert rows[1][6] == 99  # baris 3 hari 1 (index 6)
 
     def test_batch_gagal_satu_lanjut_berikutnya(self, tmp_path, monkeypatch):
-        """1 entry gagal (file terkunci — write_day_edits raise) + 1 entry
-        sukses → batch TIDAK berhenti; done(n_ok=1, n_fail=1); failed tetap
-        di staging utk retry."""
+        """1 file gagal (terkunci — batch writer raise) + 1 file sukses
+        → batch TIDAK berhenti; done(n_ok=1, n_fail=1); failed tetap
+        di staging utk retry.
+
+        v2.22.0: worker kini memanggil write_day_edits_batch (bukan
+        write_day_edits per baris) — patch diarahkan ke fungsi baru.
+        Entry pada file yang SAMA kini nasibnya bersama (satu transaksi
+        per file — by design); semantik 'gagal satu → lanjut berikutnya'
+        diuji dgn 2 file berbeda."""
         import waste_anomaly.source_writer as sw
         from ui.state import AppContext
-        p = _make_sheet(tmp_path)
+        p1 = _make_sheet(tmp_path, name="REKAP MENTAH_A.xlsx")
+        p2 = _make_sheet(tmp_path, name="REKAP MENTAH_B.xlsx")
         ctx = AppContext({})
-        e1 = self._entry(p, 2, {"3": 55.0}, {"3": 0.0})
-        e2 = self._entry(p, 2, {"4": 66.0}, {"4": 0.0})
+        e1 = self._entry(p1, 2, {"3": 55.0}, {"3": 0.0})
+        e2 = self._entry(p2, 2, {"4": 66.0}, {"4": 0.0})
         ctx.pending_updates = [e1, e2]
-        real_write = sw.write_day_edits
+        real_batch = sw.write_day_edits_batch
         calls = {"n": 0}
 
-        def flaky_write(source, row, day_edits, **kw):
+        def flaky_batch(source, updates, **kw):
             calls["n"] += 1
-            if calls["n"] == 1:  # entry pertama gagal
+            if calls["n"] == 1:  # file pertama gagal
                 raise sw.SourceWriteError("Access denied (Excel terbuka)")
-            return real_write(source, row, day_edits, **kw)
+            return real_batch(source, updates, **kw)
 
-        monkeypatch.setattr(sw, "write_day_edits", flaky_write)
-        # Worker lazy-import write_day_edits di run() — patch sw module.
+        monkeypatch.setattr(sw, "write_day_edits_batch", flaky_batch)
+        # Worker lazy-import write_day_edits_batch di run() — patch sw module.
         res = self._run_worker(ctx, ctx.pending_updates)
         assert res["done"] == (1, 1)
         assert ctx.pending_updates[0]["status"] == "failed"
@@ -253,8 +260,11 @@ class TestBatchUpdateWorker:
         assert ctx.pending_updates[1]["status"] == "done"
 
     def test_batch_idempoten_skip_entry_done(self, tmp_path, monkeypatch):
-        """Entry ber-status 'done' di-skip (write_day_edits TIDAK dipanggil
-        ulang) — klik Proses ulang tak tulis ulang yg sukses."""
+        """Entry ber-status 'done' di-skip (batch writer TIDAK dipanggil
+        utk entry itu) — klik Proses ulang tak tulis ulang yg sukses.
+
+        v2.22.0: patch diarahkan ke write_day_edits_batch; SEMANTIK
+        sama (entry 'done' tak diproses ulang)."""
         import waste_anomaly.source_writer as sw
         from ui.state import AppContext
         p = _make_sheet(tmp_path)
@@ -264,27 +274,36 @@ class TestBatchUpdateWorker:
         e_pending = self._entry(p, 2, {"4": 66.0}, {"4": 0.0})
         ctx.pending_updates = [e_done, e_pending]
         calls = {"n": 0}
-        real_write = sw.write_day_edits
+        real_batch = sw.write_day_edits_batch
 
-        def counting_write(source, row, day_edits, **kw):
+        def counting_batch(source, updates, **kw):
             calls["n"] += 1
-            return real_write(source, row, day_edits, **kw)
+            # hanya entry pending yg masuk updates (1 baris × 1 hari).
+            assert len(updates) == 1
+            assert updates[0]["day_edits"] == {"4": 66.0}
+            return real_batch(source, updates, **kw)
 
-        monkeypatch.setattr(sw, "write_day_edits", counting_write)
+        monkeypatch.setattr(sw, "write_day_edits_batch", counting_batch)
         res = self._run_worker(ctx, ctx.pending_updates)
         assert res["done"] == (1, 0)  # hanya 1 diproses (pending)
         assert calls["n"] == 1, "entry 'done' tak boleh ditulis ulang"
 
     def test_batch_cancel_antar_entry(self, tmp_path, monkeypatch):
-        """cancel() menghentikan batch ANTAR-entry (entry saat ini
-        selesai, entry berikutnya di-skip)."""
-        import waste_anomaly.source_writer as sw
+        """cancel() menghentikan batch ANTAR file (file saat ini selesai
+        commit, file berikutnya di-skip; entry-nya tetap pending).
+
+        v2.22.0: satu file = satu commit batch — cancel antar-ENTRY di
+        file yang sama kini tak mungkin (semua entry file itu di-commit
+        sekaligus). Semantik diuji dgn 5 file terpisah: cancel setelah
+        entry ke-2 selesai → file 3-5 tak tersentuh."""
         from ui.state import AppContext
         from ui.workers import BatchUpdateWorker
-        p = _make_sheet(tmp_path)
         ctx = AppContext({})
-        entries = [self._entry(p, 2, {str(d): float(d)}, {str(d): 0.0})
-                   for d in range(1, 6)]  # 5 entry
+        # 5 file terpisah (cancel antar file efektif).
+        entries = []
+        for k in range(5):
+            p = _make_sheet(tmp_path, name=f"REKAP MENTAH_{k}.xlsx")
+            entries.append(self._entry(p, 2, {"3": float(k + 1)}, {"3": 0.0}))
         ctx.pending_updates = entries
         w = BatchUpdateWorker(entries, parent=None)
         results = {"done": None}
@@ -306,6 +325,8 @@ class TestBatchUpdateWorker:
         assert entries[0]["status"] == "done"
         assert entries[1]["status"] == "done"
         assert entries[2]["status"] == "pending"  # tak tersentuh
+        assert entries[3]["status"] == "pending"
+        assert entries[4]["status"] == "pending"
 
 
 # ============================================================

@@ -899,11 +899,16 @@ class DetailPanel(Card):
         self._cur_rec = rec
         is_multi = len(src_rows) > 1
         if is_multi:
+            # v2.22.0 — teks JUJUR: nilai yg tampil = JUMLAH anggota grup.
+            # Menampung koreksi akan MEMINTA PILIHAN SATU baris sumber
+            # (dialog di _on_stage_edits) — nilai agregat TIDAK lagi
+            # ditulis identik ke semua anggota (audit v2.22.0 3a: menulis
+            # total grup ke tiap anggota = menggandakan total grup).
             lay.addWidget(self._section(
                 f"Nilai per hari ({day_rng}) — GABUNGAN {len(src_rows)} baris "
                 f"alasan grup ini (jumlah per hari). EDITABLE: ubah angka → "
-                f"“Simpan koreksi” menulis nilai ke SEMUA {len(src_rows)} "
-                f"baris Excel anggota; sel merah = hari tersangka"))
+                f"saat ditampung, pilih SATU baris sumber penerima koreksi "
+                f"(anggota lain TIDAK diubah); sel merah = hari tersangka"))
             lay.addWidget(self._editable_day_map(rec, day_names))
         else:
             lay.addWidget(self._section(
@@ -1002,7 +1007,9 @@ class DetailPanel(Card):
                     f"(tab Update nilai — BELUM ditulis ke file Excel):\n"
                     f"  File: {src_path}\n"
                     f"  baris Excel: {rows_txt} ({len(src_rows)} anggota grup)\n"
-                    f"Nilai baru ditulis SAMA ke tiap anggota saat diproses.\n\n"
+                    f"Nilai per hari di pop-up = JUMLAH seluruh anggota.\n"
+                    f"Saat menampung, Anda memilih SATU baris sumber\n"
+                    f"penerima koreksi — anggota lain TIDAK diubah.\n\n"
                     f"Setelah ditampung, tab pindah otomatis ke Update nilai.\n"
                     f"Klik 'Proses semua' di sana utk tulis sekaligus.")
         else:
@@ -1452,6 +1459,42 @@ class DetailPanel(Card):
             return
         # 2. Bangun entry staging + label dari record aktif.
         rec = getattr(self, "_cur_rec", None)
+
+        # v2.22.0 — GUARD KONSISTENSI GRUP: entry grup multi-baris
+        # TIDAK lagi membawa seluruh anggota (nilai agregat ambigu —
+        # batch worker lama menulis nilai sama ke SEMUA anggota =
+        # menggandakan total grup; audit v2.22.0 3a). User memilih
+        # SATU baris sumber penerima koreksi; anggota lain tak disentuh.
+        if len(src_rows) > 1:
+            from PySide6.QtWidgets import QInputDialog
+            items = [f"Baris Excel #{r}" for r in src_rows]
+            choice, ok = QInputDialog.getItem(
+                self, "Pilih baris sumber",
+                f"Grup ini memiliki {len(src_rows)} baris sumber "
+                f"({', '.join(f'#{r}' for r in src_rows)}).\n"
+                f"Nilai per hari di pop-up adalah JUMLAH semua baris —\n"
+                f"program TIDAK bisa menebar koreksi otomatis antar "
+                f"anggota.\n\n"
+                f"Pilih SATU baris sumber yang menerima koreksi\n"
+                f"(anggota lain TIDAK diubah):",
+                items, 0, False)
+            if not ok:
+                self._ctx.set_status(
+                    "Tampung koreksi dibatalkan (belum pilih baris).", "info")
+                return
+            try:
+                chosen_row = int(str(choice).rsplit("#", 1)[1])
+            except (IndexError, ValueError):
+                QMessageBox.warning(
+                    self, "Baris tidak valid",
+                    f"Pilihan baris tidak dikenali: {choice!r}")
+                return
+            if chosen_row not in src_rows:
+                QMessageBox.warning(
+                    self, "Baris tidak valid",
+                    f"Baris #{chosen_row} bukan anggota grup ini.")
+                return
+            src_rows = [chosen_row]
 
         def _s(name: str) -> str:
             v = rec.get(name) if rec is not None else None

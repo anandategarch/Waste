@@ -1,4 +1,4 @@
-"""view_update.py — v2.19.5 — tab "Update nilai" (staging koreksi batch).
+"""view_update.py — v2.22.0 — tab "Update nilai" (staging koreksi batch).
 
 Permintaan user: "bisa gak misal update nilai nya ke file rekap mentah
 dikumpulin dulu terus baru proses dari pada proses satu per satu? Jadi
@@ -6,20 +6,42 @@ tombol simpan koreksi hari ke file excel diganti aja Pindah ke tab Update
 nilai. Di tab update nilai itu buat tampung sementara nilai nilai yang
 aku simpan dan akan diproses nanti nya."
 
-ALUR BARU (gantikan simpan-satu-per-satu v2.16.0):
+ALUR (v2.19.5, staging batch):
   1. User edit nilai hari di pop-up detail (tab Anomali) → klik
      "➡ Pindah ke tab Update nilai" (BUKAN "💾 Simpan koreksi" lagi).
+     Grup multi-baris → pop-up meminta PILIH baris sumber (v2.22.0 —
+     anti korupsi: nilai agregat tak lagi ditulis identik ke semua
+     anggota; lihat _on_stage_edits di view_anomali).
   2. Koreksi ditampung ke ctx.pending_updates (list staging) + tab
      otomatis pindah ke "Update nilai" (signal ctx.update_staged).
   3. Tab Update nilai menampilkan tabel staging: file sumber, item,
      resto, baris Excel, hari (lama→baru), status, waktu ditambah.
   4. User review: hapus baris terpilih / kosongkan semua.
-  5. Klik "💾 Proses semua ke file Excel" → BatchUpdateWorker tulis
-     SEMUA staging ke file Excel sumber (loop per entry, backup=False,
-     langsung timpa — permintaan user v2.19.4 "jangan buat back up").
-  6. Hasil: entry 'done' (✓ tersimpan) / 'failed' (✗ alasan). Entry
-     gagal TETAP di staging utk retry setelah user tutup Excel; entry
-     sukses bisa dibersihkan (tombol "Buang yg sudah tersimpan").
+  5. Klik "💾 Proses semua ke file Excel" → BatchUpdateWorker (v2.22.0
+     TRUE BATCH): koreksi dikelompokkan per file sumber → SATU
+     transaksi per file (write_day_edits_batch: 1× resolve sheet,
+     1× full ZIP rewrite, 1× commit atomik, verifikasi penuh).
+  6. Hasil: entry 'done' (✓ tersimpan & terverifikasi) / 'failed'
+     (✗ alasan). Entry gagal TETAP di staging utk retry setelah user
+     tutup Excel; entry sukses bisa dibersihkan (tombol "Buang yg
+     sudah tersimpan").
+
+v2.22.0 — AREA PROGRES REAL-TIME (audit user: "revisi kuantiti terlalu
+lama", "tidak ada info progres", "tidak tahu sistem sedang baca/tulis/
+ganti/verifikasi"):
+  - Progress bar + persentase AKTUAL (dari pekerjaan nyata batch writer;
+    fase tanpa ukuran jujur tidak menaikkan persen palsu).
+  - Checklist 8 tahap (Validasi → Membaca sumber → Resolve sheet →
+    Menerapkan → Hitung TOTAL → File sementara → Ganti file →
+    Verifikasi) dengan status Pending/Running/Completed/Failed/
+    Cancelled.
+  - Counter: file ke-i/n, koreksi selesai/total, baris selesai/total,
+    sel selesai/total, nama file aktif.
+  - Live log tahapan (apa yg BENAR-BENAR sedang dikerjakan).
+  - Tombol "Batalkan" (checkpoint aman — tidak memotong os.replace
+    atomik; entry belum diproses tetap pending).
+  - Ringkasan hasil: file diproses, koreksi ok/gagal, baris & sel
+    berubah, durasi, detail per file, lokasi file rescue bila gagal.
 
 Tabel = QTableWidget (bukan DataTable) — list staging kecil + dinamis
 (status berubah tiap proses); QTableWidget lebih ringan utk mutasi
@@ -27,13 +49,17 @@ baris ad-hoc daripada model pandas.
 """
 from __future__ import annotations
 
+import time
 from pathlib import Path
 
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QHBoxLayout,
+    QLabel,
     QMessageBox,
+    QPlainTextEdit,
+    QProgressBar,
     QPushButton,
     QTableWidget,
     QTableWidgetItem,
@@ -42,7 +68,7 @@ from PySide6.QtWidgets import (
 )
 
 from .state import AppContext
-from .widgets import Card, WLabel, busy_feedback
+from .widgets import Card, WLabel
 from .workers import BatchUpdateWorker
 
 # Kolom tabel staging (urutan = tampil).
@@ -55,6 +81,43 @@ _COLS = (
     "#", "File sumber", "Keterangan", "Item", "Resto", "Baris Excel",
     "Hari (lama → baru)", "Status", "Ditambahkan",
 )
+
+# v2.22.0 — checklist tahapan (urutan = BATCH_PHASES minus fase terminal).
+# (label pendek, label panjang utk tooltip/log)
+_STAGES: tuple[tuple[str, str], ...] = (
+    ("validating", "Validasi koreksi"),
+    ("reading", "Membaca sumber"),
+    ("resolving", "Resolve sheet & kolom"),
+    ("applying", "Menerapkan perubahan"),
+    ("recalc", "Menghitung TOTAL"),
+    ("building", "File sementara"),
+    ("replacing", "Mengganti file asli"),
+    ("verifying", "Verifikasi hasil"),
+)
+
+# Pemetaan fase payload → key checklist stage.
+_PHASE_TO_STAGE = {
+    "VALIDATING": "validating",
+    "READING_SOURCE": "reading",
+    "RESOLVING_SHEET": "resolving",
+    "APPLYING_EDITS": "applying",
+    "RECALCULATING_TOTAL": "recalc",
+    "BUILDING_TEMP": "building",
+    "REPLACING_SOURCE": "replacing",
+    "VERIFYING": "verifying",
+}
+
+# Urutan stage (utk penandaan 'completed' saat fase berikutnya mulai).
+_STAGE_ORDER = [k for k, _lbl in _STAGES]
+
+# Render status stage: (ikon, warna).
+_STAGE_STYLE = {
+    "pending": ("•", QColor("#94a3b8")),
+    "running": ("▶", QColor("#0f766e")),
+    "completed": ("✓", QColor("#16a34a")),
+    "failed": ("✗", QColor("#dc2626")),
+    "cancelled": ("⊘", QColor("#64748b")),
+}
 
 
 def _fmt_day_edits(day_edits: dict, day_orig: dict) -> str:
@@ -81,16 +144,20 @@ def _fmt_num(v) -> str:
 
 
 class UpdateView(QWidget):
-    """Tab 'Update nilai' — tampung sementara koreksi + proses batch."""
+    """Tab 'Update nilai' — tampung sementara koreksi + proses batch
+    (v2.22.0: progres real-time per tahap + ringkasan hasil)."""
 
     def __init__(self, ctx: AppContext, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._ctx = ctx
         self._worker: BatchUpdateWorker | None = None
+        self._running = False  # kontrak closeEvent MainWindow (kumpulkan worker)
+        self._t_start: float = 0.0
         lay = QVBoxLayout(self)
         lay.setContentsMargins(8, 8, 8, 8)
         lay.setSpacing(8)
 
+        # ================= KARTU 1: STAGING (struktur lama) =================
         card = Card(self)
         card.setMinimumHeight(240)
         cl = QVBoxLayout(card)
@@ -100,14 +167,16 @@ class UpdateView(QWidget):
             "Update nilai — kumpulkan koreksi, proses sekaligus", card)
         title.setObjectName("cardTitle")
         title.setToolTip(
-            "Alur baru (v2.19.5):\n"
+            "Alur (v2.19.5 / batch writer v2.22.0):\n"
             "  1. Edit nilai hari di pop-up detail (tab Anomali).\n"
             "  2. Klik '➡ Pindah ke tab Update nilai' — koreksi ditampung\n"
             "     di tabel ini (BELUM ditulis ke file Excel).\n"
             "  3. Kumpulkan beberapa koreksi (item/hari berbeda).\n"
-            "  4. Klik '💾 Proses semua ke file Excel' — tulis SEMUA\n"
-            "     koreksi ke file REKAP MENTAH sumber (langsung timpa,\n"
-            "     tanpa backup — sesuai permintaan Anda).\n"
+            "  4. Klik '💾 Proses semua ke file Excel' — semua koreksi\n"
+            "     ditulis SEKALIGUS per file sumber (satu transaksi:\n"
+            "     validasi → patch → 1× tulis → 1× ganti atomik →\n"
+            "     verifikasi; langsung timpa tanpa backup — sesuai\n"
+            "     permintaan Anda).\n"
             "  5. Entry gagal (file dibuka Excel?) tetap di daftar utk\n"
             "     diulang setelah Anda tutup Excel lalu klik Proses lagi.\n\n"
             "Tips: tutup file Excel sumber sebelum klik Proses supaya tak\n"
@@ -116,7 +185,9 @@ class UpdateView(QWidget):
         desc = WLabel(
             "Koreksi yang Anda kumpulkan di tab Anomali tertampung di sini. "
             "Saat sudah siap, klik “Proses semua ke file Excel” — semua "
-            "koreksi ditulis sekaligus ke file REKAP MENTAH sumber.", card)
+            "koreksi ditulis sekaligus (satu transaksi per file) ke file "
+            "REKAP MENTAH sumber, dengan progres tahapan real-time di "
+            "bawah.", card)
         desc.setObjectName("hint")
         desc.setWordWrap(True)
         cl.addWidget(desc)
@@ -155,9 +226,11 @@ class UpdateView(QWidget):
             "QPushButton:disabled { background:#cbd5e1; color:#94a3b8; }")
         self._btn_process.setToolTip(
             "Tulis SEMUA koreksi staging ke file Excel sumber (REKAP "
-            "MENTAH) sekaligus.\nLangsung timpa file asli — tanpa backup "
-            "(permintaan Anda).\nTutup file di Excel dulu supaya tak "
-            "kena WinError 5 (akses ditolak).")
+            "MENTAH) sekaligus.\nSatu transaksi per file: validasi semua "
+            "patch → tulis 1× →\nganti file atomik 1× → verifikasi penuh "
+            "(progres per tahap\nikut tampil di panel bawah).\nLangsung "
+            "timpa file asli — tanpa backup (permintaan Anda).\nTutup file "
+            "di Excel dulu supaya tak kena WinError 5 (akses ditolak).")
         self._btn_process.clicked.connect(self._on_process)
         rl.addWidget(self._btn_process)
         cl.addWidget(ctrl)
@@ -187,6 +260,99 @@ class UpdateView(QWidget):
         cl.addWidget(self._table, 1)
 
         lay.addWidget(card)
+
+        # ============ KARTU 2: PROGRES REAL-TIME (v2.22.0) ============
+        pcard = Card(self)
+        pl = QVBoxLayout(pcard)
+        pl.setContentsMargins(12, 10, 12, 10)
+        pl.setSpacing(6)
+        ptitle = WLabel("Progres penulisan ke file Excel", pcard)
+        ptitle.setObjectName("cardTitle")
+        pl.addWidget(ptitle)
+
+        # Baris: fase aktif (kiri, kuat) + tombol batal (kanan).
+        prow = QWidget(pcard)
+        prl = QHBoxLayout(prow)
+        prl.setContentsMargins(0, 0, 0, 0)
+        prl.setSpacing(10)
+        self._lbl_phase = WLabel("Belum ada proses — klik “Proses semua” "
+                                 "untuk memulai.", prow)
+        self._lbl_phase.setStyleSheet(
+            "font-weight:700; color:#0f766e;")
+        self._lbl_phase.setWordWrap(True)
+        prl.addWidget(self._lbl_phase, 1)
+        self._btn_cancel = QPushButton("⛔ Batalkan proses", prow)
+        self._btn_cancel.setEnabled(False)
+        self._btn_cancel.setToolTip(
+            "Batalkan batch di CHECKPOINT AMAN (antar baris / sebelum "
+            "file diganti).\nPenggantian file atomik yang sedang berjalan "
+            "TIDAK dipotong —\nproses selesai dulu lalu pembatalan "
+            "berlaku. Entry yang belum\ndiproses tetap pending (bisa "
+            "diproses ulang).")
+        self._btn_cancel.clicked.connect(self._on_cancel)
+        prl.addWidget(self._btn_cancel)
+        pl.addWidget(prow)
+
+        # Progress bar + persentase aktual.
+        self._bar = QProgressBar(pcard)
+        self._bar.setRange(0, 100)
+        self._bar.setValue(0)
+        self._bar.setFormat("%p% — persen dari pekerjaan nyata "
+                            "(validasi→tulis→ganti→verifikasi)")
+        self._bar.setTextVisible(True)
+        pl.addWidget(self._bar)
+
+        # File aktif + counter.
+        self._lbl_file = WLabel("File: —", pcard)
+        self._lbl_file.setObjectName("hint")
+        pl.addWidget(self._lbl_file)
+        self._lbl_counts = WLabel(
+            "Koreksi 0/0 · Baris sumber 0/0 · Sel 0/0", pcard)
+        self._lbl_counts.setObjectName("hint")
+        pl.addWidget(self._lbl_counts)
+
+        # Checklist tahapan (2 kolom × 4 baris).
+        self._stage_labels: dict[str, QLabel] = {}
+        grid = QWidget(pcard)
+        gl = QHBoxLayout(grid)
+        gl.setContentsMargins(0, 0, 0, 0)
+        gl.setSpacing(18)
+        for col_i in range(2):
+            colw = QWidget(grid)
+            col = QVBoxLayout(colw)
+            col.setContentsMargins(0, 0, 0, 0)
+            col.setSpacing(2)
+            for key, label in _STAGES[col_i * 4:(col_i + 1) * 4]:
+                sl = QLabel(f"•  {label}")
+                sl.setToolTip(f"Tahap: {label}")
+                self._stage_labels[key] = sl
+                col.addWidget(sl)
+            col.addStretch(1)
+            gl.addWidget(colw, 1)
+        pl.addWidget(grid)
+
+        # Live log tahapan (max 400 baris — anti memori).
+        self._log = QPlainTextEdit(pcard)
+        self._log.setReadOnly(True)
+        self._log.setMaximumBlockCount(400)
+        self._log.setPlaceholderText(
+            "Log tahapan akan muncul di sini saat proses berjalan "
+            "(validasi, baca sumber, patch sel, TOTAL, file sementara, "
+            "ganti file, verifikasi)…")
+        self._log.setStyleSheet(
+            "QPlainTextEdit { font-family:Consolas,monospace; "
+            "font-size:12px; background:#f8fafc; border:1px solid "
+            "#e2e8f0; border-radius:4px; }")
+        pl.addWidget(self._log, 1)
+
+        # Ringkasan hasil (muncul setelah selesai).
+        self._lbl_result = WLabel("", pcard)
+        self._lbl_result.setWordWrap(True)
+        self._lbl_result.hide()
+        pl.addWidget(self._lbl_result)
+
+        pcard.setMinimumHeight(260)
+        lay.addWidget(pcard)
 
         # Wire signal ctx — refresh saat staging berubah.
         self._ctx.updates_changed.connect(self.refresh)
@@ -228,13 +394,15 @@ class UpdateView(QWidget):
         self._lbl_info.setText(
             f"Total {n_total} koreksi — pending {n_pending} · "
             f"✓ tersimpan {n_done} · ✗ gagal {n_fail}")
-        # Enabled-state tombol.
+        # Enabled-state tombol (semua beku saat worker jalan — anti
+        # mutasi staging di tengah batch).
+        busy = self._worker is not None
         has_rows = n_total > 0
         has_pending = n_pending > 0 or n_fail > 0
-        self._btn_remove.setEnabled(has_rows and self._worker is None)
-        self._btn_clear_done.setEnabled(n_done > 0 and self._worker is None)
-        self._btn_clear_all.setEnabled(has_rows and self._worker is None)
-        self._btn_process.setEnabled(has_pending and self._worker is None)
+        self._btn_remove.setEnabled(has_rows and not busy)
+        self._btn_clear_done.setEnabled(n_done > 0 and not busy)
+        self._btn_clear_all.setEnabled(has_rows and not busy)
+        self._btn_process.setEnabled(has_pending and not busy)
 
     def on_shown(self) -> None:
         """Dipanggil MainWindow saat tab dibuka — refresh staging (mungkin
@@ -326,6 +494,16 @@ class UpdateView(QWidget):
         # Konfirmasi: daftar file yg akan ditulis + jumlah koreksi.
         files = sorted({Path(e["source"]).name
                         for e in entries if e.get("status") != "done"})
+        # v2.22.0: deteksi entry grup multi-baris (ditolak worker) —
+        # konfirmasi jujur SEBELUM mulai (bukan gagal diam-diam nanti).
+        n_multi = sum(
+            1 for e in entries
+            if e.get("status") != "done" and len(e.get("src_rows") or []) > 1)
+        multi_txt = (
+            f"\n⚠ {n_multi} entry GRUP MULTI-BARIS akan DITOLAK (nilai "
+            f"agregat ambigu —\n  buka pop-up detail & pilih satu baris "
+            f"sumber, lalu tampung ulang).\n"
+            if n_multi else "")
         confirm = QMessageBox(self)
         confirm.setIcon(QMessageBox.Icon.Question)
         confirm.setWindowTitle("Konfirmasi Proses Batch")
@@ -333,9 +511,11 @@ class UpdateView(QWidget):
             f"Akan menulis {n_to_process} koreksi ke file Excel sumber:\n\n"
             f"  File: {', '.join(files)}\n"
             f"  Total entry: {len(entries)} (pending {n_pending} + "
-            f"retry failed {n_fail})\n\n"
-            f"Langsung timpa file asli — tanpa backup.\n"
-            f"TOTAL per baris dihitung ulang = sum hari 1-31.\n\n"
+            f"retry failed {n_fail})\n{multi_txt}\n"
+            f"Satu transaksi per file: validasi semua → tulis 1× → ganti "
+            f"atomik 1× →\nverifikasi penuh. TOTAL per baris dihitung "
+            f"ulang = sum hari 1-31.\nLangsung timpa file asli — tanpa "
+            f"backup.\n\n"
             f"PENTING: tutup file Excel sumber dulu bila terbuka (anti "
             f"WinError 5). Lanjutkan?")
         confirm.setStandardButtons(
@@ -345,27 +525,153 @@ class UpdateView(QWidget):
             self._ctx.set_status("Proses batch dibatalkan user.", "info")
             return
         confirm.deleteLater()
-        # Start worker.
+        # Start worker + reset panel progres.
+        self._reset_progress_panel()
+        self._t_start = time.perf_counter()
         self._worker = BatchUpdateWorker(entries, parent=self)
         self._worker.progress.connect(self._on_progress)
+        self._worker.stage.connect(self._on_stage)
         self._worker.done.connect(self._on_done)
+        self._worker.summary.connect(self._on_summary)
         self._worker.finished.connect(self._worker.deleteLater)
-        # Disable tombol selama proses.
+        # Disable tombol selama proses + aktifkan batal.
+        self._running = True
         self._btn_process.setEnabled(False)
         self._btn_process.setText("⏳ Memproses…")
         self._btn_remove.setEnabled(False)
         self._btn_clear_done.setEnabled(False)
         self._btn_clear_all.setEnabled(False)
+        self._btn_cancel.setEnabled(True)
+        self._btn_cancel.setText("⛔ Batalkan proses")
         self._ctx.set_status(
             f"Memproses {n_to_process} koreksi ke file Excel (background)…",
             "running")
         self._ctx.log(f"[update-nilai] mulai proses batch: {n_to_process} "
                       f"koreksi ke {len(files)} file")
+        self._log.appendPlainText(
+            f"— Proses batch dimulai: {n_to_process} koreksi, "
+            f"{len(files)} file —")
         self._worker.start()
 
-    @busy_feedback
+    def _on_cancel(self) -> None:
+        """Minta pembatalan (checkpoint aman di worker/batch writer)."""
+        if self._worker is None:
+            return
+        self._btn_cancel.setEnabled(False)
+        self._btn_cancel.setText("⏳ Membatalkan…")
+        self._worker.cancel()
+        self._log.appendPlainText("— Pembatalan diminta (menunggu "
+                                  "checkpoint aman…) —")
+        self._ctx.set_status(
+            "Membatalkan batch di checkpoint aman…", "running")
+
+    # ------------------------------------------------------------
+    # Progres terstruktur (v2.22.0) — dipanggil dari worker thread via
+    # signal Qt (CROSS-THREAD SAFE; tidak ada operasi UI di worker).
+    # ------------------------------------------------------------
+    def _reset_progress_panel(self) -> None:
+        """Reset panel progres utk run baru."""
+        self._bar.setValue(0)
+        self._lbl_phase.setText("Menyiapkan batch…")
+        self._lbl_phase.setStyleSheet("font-weight:700; color:#0f766e;")
+        self._lbl_file.setText("File: —")
+        self._lbl_counts.setText("Koreksi 0/0 · Baris sumber 0/0 · Sel 0/0")
+        for key, sl in self._stage_labels.items():
+            self._set_stage(key, "pending")
+        self._lbl_result.hide()
+        self._lbl_result.setText("")
+
+    def _set_stage(self, key: str, state: str) -> None:
+        """Set status satu tahap checklist (ikon + warna + teks)."""
+        sl = self._stage_labels.get(key)
+        if sl is None:
+            return
+        label = dict(_STAGES)[key]
+        icon, color = _STAGE_STYLE.get(state, _STAGE_STYLE["pending"])
+        text = f"{icon}  {label}"
+        if state == "running":
+            text = f"{icon}  {label} …"
+        sl.setText(text)
+        # QLabel tak punya setForeground (itu QTableWidgetItem) — warna
+        # via stylesheet hex (QColor.name() → "#rrggbb").
+        sl.setStyleSheet(f"color:{color.name()};")
+
+    def _on_stage(self, payload: dict) -> None:
+        """Update panel progres dari payload fase batch writer."""
+        try:
+            phase = str(payload.get("phase", ""))
+            msg = str(payload.get("message", ""))
+            pct = payload.get("percent", 0.0)
+            # Bar: hanya fase non-terminal menggerakkan angka (COMPLETED
+            # = 100; FAILED/CANCELLED membekukan posisi terakhir — jujur).
+            if phase == "FAILED":
+                self._bar.setFormat("GAGAL — %p%")
+            elif phase == "CANCELLED":
+                self._bar.setFormat("DIBATALKAN — %p%")
+            else:
+                self._bar.setFormat("%p%")
+                if isinstance(pct, (int, float)):
+                    self._bar.setValue(max(0, min(100, int(round(pct)))))
+            # Fase aktif.
+            if msg:
+                self._lbl_phase.setText(msg)
+            color = "#0f766e"
+            if phase == "FAILED":
+                color = "#dc2626"
+            elif phase == "CANCELLED":
+                color = "#64748b"
+            elif phase == "COMPLETED":
+                color = "#16a34a"
+            self._lbl_phase.setStyleSheet(f"font-weight:700; color:{color};")
+            # File aktif + counter.
+            cf = str(payload.get("current_file", "") or "")
+            fi = payload.get("file_index", 0)
+            tf = payload.get("total_files", 1)
+            self._lbl_file.setText(
+                f"File: {cf or '—'}"
+                + (f"  (ke-{fi + 1} dari {tf})" if cf else ""))
+            self._lbl_counts.setText(
+                f"Koreksi {payload.get('processed_entries', 0)}/"
+                f"{payload.get('total_entries', 0)} · "
+                f"Baris sumber {payload.get('processed_rows', 0)}/"
+                f"{payload.get('total_rows', 0)} · "
+                f"Sel {payload.get('processed_cells', 0)}/"
+                f"{payload.get('total_cells', 0)}")
+            # Checklist: fase P menandai stage P running + semua stage
+            # SEBELUM P completed (monotonik, tak mundur).
+            stage_key = _PHASE_TO_STAGE.get(phase)
+            if stage_key is not None:
+                pos = _STAGE_ORDER.index(stage_key)
+                for k in _STAGE_ORDER[:pos]:
+                    self._set_stage(k, "completed")
+                self._set_stage(stage_key, "running")
+            elif phase == "COMPLETED":
+                for k in _STAGE_ORDER:
+                    self._set_stage(k, "completed")
+            elif phase == "FAILED":
+                cur = self._current_running_stage()
+                if cur is not None:
+                    self._set_stage(cur, "failed")
+            elif phase == "CANCELLED":
+                cur = self._current_running_stage()
+                if cur is not None:
+                    self._set_stage(cur, "cancelled")
+            # Live log (satu baris per event; msg kosong di-skip).
+            if msg:
+                self._log.appendPlainText(f"[{phase}] {msg}")
+        except Exception:  # noqa: BLE001 — UI progres tak boleh crash run
+            pass
+
+    def _current_running_stage(self) -> str | None:
+        """Stage checklist yang sedang running (atau None)."""
+        for key, sl in self._stage_labels.items():
+            if sl.text().startswith("▶"):
+                return key
+        return None
+
     def _on_progress(self, idx: int, ok: bool, msg: str) -> None:
-        """Worker selesai satu entry — update status + log."""
+        """Worker selesai satu entry — update status + log (LEGACY signal,
+        dipancar saat status entry berubah: validasi/konflik/commit file)."""
         status = "done" if ok else "failed"
         self._ctx.mark_update_status(idx, status, error=None if ok else msg)
         e = self._ctx.pending_updates[idx]
@@ -381,6 +687,9 @@ class UpdateView(QWidget):
         if self._worker is not None:
             self._worker.deleteLater()
             self._worker = None
+        self._running = False
+        self._btn_cancel.setEnabled(False)
+        self._btn_cancel.setText("⛔ Batalkan proses")
         self._btn_process.setText("💾 Proses semua ke file Excel")
         self._btn_process.setEnabled(self._ctx.pending_unprocessed_count() > 0
                                      or any(e.get("status") == "failed"
@@ -416,6 +725,54 @@ class UpdateView(QWidget):
             f"[update-nilai] SELESAI: {n_ok} ok, {n_fail} gagal dari "
             f"{total} entry.")
         self.refresh()
+
+    def _on_summary(self, s: dict) -> None:
+        """Ringkasan kaya (v2.22.0) — panel hasil + log detail per file."""
+        try:
+            status = s.get("status", "completed")
+            dur = s.get("duration_s", 0.0)
+            files_ok = s.get("files_processed", 0)
+            files_failed = s.get("files_failed", 0)
+            entries_ok = s.get("entries_ok", 0)
+            entries_failed = s.get("entries_failed", 0)
+            rows = s.get("rows_written", 0)
+            cells = s.get("cells_written", 0)
+            totals = s.get("totals_updated", 0)
+            file_results = s.get("file_results") or []
+            lines = []
+            if status == "cancelled":
+                lines.append(
+                    f"⊘ DIBATALKAN setelah {dur:.1f}s — "
+                    f"{entries_ok} koreksi sudah tersimpan; sisanya tetap "
+                    f"pending (bisa diproses ulang).")
+            elif status == "completed":
+                lines.append(
+                    f"✓ SELESAI dalam {dur:.1f}s — {files_ok} file sumber "
+                    f"diproses: {entries_ok} koreksi, {rows} baris, "
+                    f"{cells} sel, {totals} TOTAL (semua TERVERIFIKASI "
+                    f"baca-ulang).")
+            else:
+                lines.append(
+                    f"⚠ SELESAI dalam {dur:.1f}s — {entries_ok} koreksi "
+                    f"tersimpan, {entries_failed} GAGAL "
+                    f"({files_failed} file bermasalah).")
+            for fr in file_results:
+                mark = "✓" if fr.get("ok") else "✗"
+                if fr.get("ok"):
+                    lines.append(
+                        f"  {mark} {fr.get('file', '')}: {fr.get('entries', 0)} "
+                        f"koreksi · {fr.get('rows', 0)} baris · "
+                        f"{fr.get('cells', 0)} sel · {fr.get('totals', 0)} "
+                        f"TOTAL")
+                else:
+                    err = str(fr.get("error", "")).split("\n")[0][:120]
+                    lines.append(f"  {mark} {fr.get('file', '')}: GAGAL — {err}")
+            self._lbl_result.setText("\n".join(lines))
+            self._lbl_result.show()
+            for ln in lines:
+                self._log.appendPlainText(ln)
+        except Exception:  # noqa: BLE001 — ringkasan tak boleh crash UI
+            pass
 
 
 def _status_render(status: str, error: str | None) -> tuple[str, QColor]:

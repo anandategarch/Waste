@@ -27,7 +27,10 @@ memanggilnya).
 """
 from __future__ import annotations
 
+import os
+import time
 import traceback
+from collections import OrderedDict
 from pathlib import Path
 
 import pandas as pd
@@ -381,33 +384,62 @@ class SaveEditsWorker(QThread):
 
 
 class BatchUpdateWorker(QThread):
-    """v2.19.5 — proses SEMUA koreksi staging ke file Excel (batch).
+    """v2.22.0 — TRUE BATCH: proses SEMUA koreksi staging per FILE SUMBER.
 
-    Menggantikan jalur SaveEditsWorker satu-per-satu (user: "bisa gak
-    misal update nilai nya ke file rekap mentah dikumpulin dulu terus
-    baru proses dari pada proses satu per satu?"). Tab Update nilai
-    menampung staging; tombol 'Proses semua' menjalankan worker ini.
+    AUDIT v2.22.0 (docs/AUDIT_V2220_UPDATE_NILAI.md): run() lama
+    memanggil write_day_edits() PER BARIS — file sumber sama dibuka
+    2×N×R, seluruh ZIP workbook ditulis ulang N×R, os.replace N×R.
+    20 koreksi di satu file = 20 full rewrite (puluhan detik di file
+    9-67MB) + progres hanya muncul setelah entry selesai.
 
-    Input: list entry staging (sama dgn ctx.pending_updates — dipakai
-    APA ADANYA; index entry == index ctx.pending_updates supaya
-    mark_update_status(idx) tepat). Entry ber-status 'done' di-skip
-    (idempoten — klik Proses ulang tak tulis ulang yg sukses).
-
-    Per entry: loop src_rows (anggota grup) → write_day_edits per row
-    (backup=False, langsung timpa file asli — permintaan user v2.19.4).
-    Bila satu row gagal → entry FAILED (anti sebagian-tulis: tulis ke
-    anggota grup harus konsisten atau gagal total — pola SaveEditsWorker).
-    Entry gagal TETAP di staging (status='failed') utk retry setelah
-    user tutup Excel; batch lanjut entry berikutnya (jangan hentikan
-    seluruh batch karena 1 file terkunci).
+    ARSITEKTUR BARU:
+      1. Kumpulkan entry staging (skip 'done' — idempoten).
+      2. Kelompokkan per CANONICAL absolute source path (realpath —
+         entri beda penulisan path ke file yang sama = satu batch).
+      3. Pre-validasi entry: kelengkapan field; GUARD grup multi-baris
+         (edit agregat ambigu DITOLAK jujur — dulu nilai grup ditulis
+         identik ke semua anggota = korupsi total grup; kini pop-up
+         meminta PILIH baris sumber saat menampung).
+      4. Deteksi KONFLIK: dua entry menarget sel (baris, hari) sama
+         dgn nilai beda → entry terlibat GAGAL dgn pesan konflik
+         (tidak ada silent last-wins); entry tak terlibat lanjut.
+      5. Per file: write_day_edits_batch() — SATU transaksi (validasi
+         semua patch → resolve sheet 1× → patch XML single-pass →
+         1× build tmp → verifikasi tmp → 1× commit atomik →
+         verifikasi final). Entry ditandai 'done' HANYA setelah
+         verifikasi tuntas (kontrak anti sukses palsu).
+      6. Gagal satu file TIDAK menghentikan file lain; file terkunci
+         (Excel dibuka) → entry file itu 'failed' utk retry.
 
     Signals:
-      progress(idx, ok, msg) — per entry (idx = index ctx.pending_updates).
-      done(n_ok, n_fail)     — ringkasan akhir.
+      progress(idx, ok, msg) — LEGACY per-entry (dipertahankan utk
+          kompatibilitas pemanggil lama; dipancar saat status entry
+          berubah — validasi/konflik/commit file).
+      stage(dict)            — v2.22.0 progres terstruktur (phase/
+          current_file/file_index/total_files/processed_entries/
+          total_entries/processed_rows/total_rows/processed_cells/
+          total_cells/percent/message) — throttled anti banjir event
+          loop Qt (interval min 60ms; perubahan fase selalu lewat).
+      done(n_ok, n_fail)     — LEGACY ringkasan akhir.
+      summary(dict)          — v2.22.0 ringkasan kaya: files_processed/
+          files_failed/entries_ok/entries_failed/rows_written/
+          cells_written/totals_updated/duration_s/file_results
+          (nama, ok, error, rescue)/status.
+
+    Pembatalan (cancel()): checkpoint ANTAR file + di DALAM batch
+    writer pada titik aman (antar baris, sebelum build/commit — TIDAK
+    saat os.replace atomik). Entry yang belum diproses TETAP 'pending'
+    (bukan 'failed') — bisa diproses ulang.
     """
 
     progress = Signal(int, bool, str)
+    stage = Signal(dict)
     done = Signal(int, int)
+    summary = Signal(dict)
+
+    # Anti-flood event loop Qt: emisi stage dibatasi interval minimum;
+    # perubahan FASE selalu dipancar (UI checklist perlu transisi).
+    _STAGE_MIN_INTERVAL = 0.06
 
     def __init__(self, entries: list[dict], parent=None) -> None:
         super().__init__(parent)
@@ -415,53 +447,335 @@ class BatchUpdateWorker(QThread):
         # via mark_update_status dilihat UpdateView secara langsung).
         self._entries = list(entries)
         self._cancel = False
+        self._last_stage_t = 0.0
+        self._last_phase = ""
 
     def cancel(self) -> None:
-        """Batalkan ANTAR-entry (pola FolderScanWorker — efektif setelah
-        entry saat ini selesai; write_day_edits sendiri tak bisa cancel
-        tengah-jalan). Dipakai closeEvent supaya close saat batch berjalan
-        tak menghancurkan QThread hidup."""
+        """Batalkan — efektif di checkpoint aman (antar file; di dalam
+        batch writer antar baris / sebelum commit; TIDAK saat os.replace
+        atomik berlangsung). Dipakai closeEvent supaya close saat batch
+        berjalan tak menghancurkan QThread hidup."""
         self._cancel = True
 
-    def run(self) -> None:
+    # ----------------------------------------------------------------
+    # Emisi stage ter-throttle
+    # ----------------------------------------------------------------
+    def _emit_stage(self, payload: dict, force: bool = False) -> None:
+        now = time.perf_counter()
+        phase = str(payload.get("phase", ""))
+        # force=True utk emisi TERMINAL (CANCELLED/FAILED/COMPLETED akhir):
+        # pesan ringkasan batch tak boleh tertelan throttle (fase sama dgn
+        # event COMPLETED per-file terakhir).
+        if (force or phase != self._last_phase
+                or now - self._last_stage_t > self._STAGE_MIN_INTERVAL):
+            self._last_stage_t = now
+            self._last_phase = phase
+            self.stage.emit(dict(payload))
+
+    def _stage_payload(self, **kw) -> dict:
+        base = {
+            "phase": "VALIDATING", "current_file": "",
+            "file_index": 0, "total_files": 1,
+            "processed_entries": 0, "total_entries": 0,
+            "processed_rows": 0, "total_rows": 0,
+            "processed_cells": 0, "total_cells": 0,
+            "percent": 0.0, "message": "",
+        }
+        base.update(kw)
+        return base
+
+    # ----------------------------------------------------------------
+    # run — orkestrasi batch per file
+    # ----------------------------------------------------------------
+    def run(self) -> None:  # noqa: C901 — orkestrasi multi-fase (kontrak worker)
         from waste_anomaly.source_writer import (
-            SourceWriteError, write_day_edits)
+            SourceWriteCancelled, SourceWriteError, write_day_edits_batch)
+        t0 = time.perf_counter()
+        entries = self._entries
+        todo = [(i, e) for i, e in enumerate(entries)
+                if e.get("status") != "done"]
         n_ok = 0
         n_fail = 0
-        for i, entry in enumerate(self._entries):
-            if self._cancel:
-                break
-            # Skip entry sudah sukses (idempoten — Proses ulang tak tulis
-            # ulang entry 'done').
-            if entry.get("status") == "done":
-                continue
-            source = entry.get("source")
-            src_rows = entry.get("src_rows") or []
-            day_edits = entry.get("day_edits") or {}
+        file_results: list[dict] = []
+        cancelled = False
+
+        self._emit_stage(self._stage_payload(
+            phase="VALIDATING",
+            total_entries=len(todo),
+            message=f"Memeriksa {len(todo)} koreksi staging…"))
+
+        # ---- 1) Pre-validasi entry + GUARD grup multi-baris ----
+        valid: list[tuple[int, dict]] = []
+        for i, e in todo:
+            source = e.get("source")
+            src_rows = e.get("src_rows") or []
+            day_edits = e.get("day_edits") or {}
             if not source or not src_rows or not day_edits:
                 n_fail += 1
                 self.progress.emit(
                     i, False, "Entry tidak lengkap (source/src_rows/day_edits).")
                 continue
-            try:
-                # Tulis tiap baris anggota grup (pola SaveEditsWorker).
-                # Bila satu row gagal → entry FAILED (anti sebagian-tulis).
-                for r in src_rows:
-                    write_day_edits(source, int(r), day_edits,
-                                    logger=None, backup=False)
-                n_ok += 1
+            if len(src_rows) > 1:
+                # v2.22.0 — anti korupsi grup: nilai agregat TIDAK
+                # ditulis identik ke semua anggota (audit 3a). Pop-up
+                # kini meminta pilihan baris sumber saat menampung;
+                # entry lama multi-baris ditolak jujur utk di-stage ulang.
                 rows_txt = ", ".join(f"#{r}" for r in src_rows)
+                n_fail += 1
                 self.progress.emit(
-                    i, True,
-                    f"{len(day_edits)} hari × {len(src_rows)} baris "
-                    f"({rows_txt}) tersimpan.")
-            except SourceWriteError as e:
+                    i, False,
+                    f"Entry grup multi-baris ({rows_txt}) DITOLAK — nilai "
+                    f"agregat ambigu (pop-up menampilkan JUMLAH grup; "
+                    f"menulis nilai sama ke semua baris = menggandakan "
+                    f"total). Buka pop-up detail lagi dan pilih SATU "
+                    f"baris sumber saat menampung koreksi.")
+                continue
+            try:
+                int(src_rows[0])
+            except (TypeError, ValueError):
                 n_fail += 1
-                self.progress.emit(i, False, str(e))
-            except Exception as e:  # noqa: BLE001 — error ke UI, bukan crash
-                n_fail += 1
-                self.progress.emit(i, False, f"{type(e).__name__}: {e}")
+                self.progress.emit(i, False, f"src_row invalid: {src_rows[0]!r}")
+                continue
+            valid.append((i, e))
+        if not valid:
+            self.done.emit(n_ok, n_fail)
+            self.summary.emit({
+                "status": "failed" if n_fail else "completed",
+                "files_processed": 0, "files_failed": 0,
+                "entries_ok": n_ok, "entries_failed": n_fail,
+                "rows_written": 0, "cells_written": 0, "totals_updated": 0,
+                "duration_s": time.perf_counter() - t0,
+                "file_results": file_results,
+            })
+            return
+
+        # ---- 2) Kelompokkan per canonical absolute source path ----
+        # OrderedDict = urutan kemunculan pertama (stabil & prediktabel).
+        groups: "OrderedDict[str, list[tuple[int, dict]]]" = OrderedDict()
+        for i, e in valid:
+            canon = os.path.realpath(str(e["source"]))
+            groups.setdefault(canon, []).append((i, e))
+
+        # ---- 3) Deteksi KONFLIK per file (sel sama, nilai beda) ----
+        # Entry terlibat konflik GAGAL (pesan menyebut kedua nilai);
+        # entry tak terlibat di file yang sama tetap diproses.
+        group_updates: dict[str, list[tuple[int, dict]]] = {}
+        for canon, members in groups.items():
+            cell_map: dict[tuple[int, str], list[tuple[float, int]]] = {}
+            for i, e in members:
+                row = int(e["src_rows"][0])
+                for day, val in (e["day_edits"] or {}).items():
+                    try:
+                        v = 0.0 if val is None else float(val)
+                    except (TypeError, ValueError):
+                        v = 0.0
+                    cell_map.setdefault((row, str(day)), []).append((v, i))
+            conflicted: set[int] = set()
+            for (row, day), vals in cell_map.items():
+                distinct = []
+                for v, _i in vals:
+                    if not any(abs(v - d) <= 1e-9 for d in distinct):
+                        distinct.append(v)
+                if len(distinct) > 1:
+                    wants = "; ".join(
+                        f"entry #{i + 1} minta {v:g}" for v, i in vals)
+                    for _v, i in vals:
+                        if i not in conflicted:
+                            conflicted.add(i)
+                            n_fail += 1
+                            self.progress.emit(
+                                i, False,
+                                f"KONFLIK: baris #{row} hari {day} diminta "
+                                f"nilai berbeda ({wants}). Hapus salah satu "
+                                f"koreksi lalu ulangi — file TIDAK diubah.")
+            keep = [(i, e) for i, e in members if i not in conflicted]
+            if keep:
+                group_updates[canon] = keep
+
+        # ---- 4) Hitung agregat global (base/total utk payload) ----
+        per_file: list[tuple[str, list[tuple[int, dict]]]] = list(
+            group_updates.items())
+        merged_cache: dict[str, dict[int, dict[str, float]]] = {}
+        for canon, members in per_file:
+            merged: dict[int, dict[str, float]] = {}
+            for _i, e in members:
+                row = int(e["src_rows"][0])
+                for day, val in (e["day_edits"] or {}).items():
+                    v = 0.0 if val is None else float(val)
+                    merged.setdefault(row, {})[str(day)] = v
+            merged_cache[canon] = merged
+        total_files = len(per_file)
+        total_rows_all = sum(len(m) for m in merged_cache.values())
+        total_cells_all = sum(
+            sum(len(d) for d in m.values()) for m in merged_cache.values())
+        total_entries_all = len(todo)
+        base_rows = 0
+        base_cells = 0
+
+        # ---- 5) Proses per file: SATU transaksi batch ----
+        files_done = 0
+        for fi, (canon, members) in enumerate(per_file):
+            if self._cancel:
+                cancelled = True
+                break
+            src_name = Path(canon).name
+            merged = merged_cache[canon]
+            updates = [{"src_row": r, "day_edits": dict(days)}
+                       for r, days in sorted(merged.items())]
+            rows_f = len(merged)
+            cells_f = sum(len(d) for d in merged.values())
+            fctx = {
+                "current_file": src_name,
+                "file_index": fi,
+                "total_files": total_files,
+                "processed_entries": n_ok + n_fail,
+                "total_entries": total_entries_all,
+                "base_rows": base_rows,
+                "total_rows": total_rows_all,
+                "base_cells": base_cells,
+                "total_cells": total_cells_all,
+            }
+            idxs = [i for i, _e in members]
+            try:
+                result = write_day_edits_batch(
+                    canon, updates,
+                    progress_callback=self._emit_stage,
+                    cancel_check=lambda: self._cancel,
+                    logger=None, backup=False, file_context=fctx)
+                # Entry ditandai done HANYA setelah verifikasi final
+                # (write_day_edits_batch sudah memverifikasi sebelum
+                # return — kontrak anti sukses palsu).
+                for i in idxs:
+                    e = entries[i]
+                    n_days = len(e.get("day_edits") or {})
+                    row = e.get("src_rows", [None])[0]
+                    self.progress.emit(
+                        i, True,
+                        f"{n_days} hari (baris #{row}) tersimpan & "
+                        f"terverifikasi ({result['cells_written']} sel, "
+                        f"{result['totals_updated']} TOTAL, "
+                        f"{result['duration_s']:.1f}s).")
+                n_ok += len(idxs)
+                file_results.append({
+                    "file": src_name, "ok": True,
+                    "rows": rows_f, "cells": cells_f,
+                    "totals": result.get("totals_updated", 0),
+                    "entries": len(idxs), "error": "", "rescue": "",
+                })
+            except SourceWriteCancelled:
+                cancelled = True
+                # File ini GAGAL COMMIT (dibatalkan di checkpoint aman) —
+                # entry-nya tetap 'pending' (bukan failed): bisa diproses
+                # ulang. Jangan hitung sbg fail.
+                self._emit_stage(self._stage_payload(
+                    phase="CANCELLED", current_file=src_name,
+                    file_index=fi, total_files=total_files,
+                    processed_entries=n_ok + n_fail,
+                    total_entries=total_entries_all,
+                    processed_rows=base_rows, total_rows=total_rows_all,
+                    processed_cells=base_cells, total_cells=total_cells_all,
+                    message=f"Dibatalkan saat memproses '{src_name}' — "
+                            f"file asli utuh, entry tetap pending."),
+                force=True)
+                break
+            except SourceWriteError as exc:
+                for i in idxs:
+                    self.progress.emit(i, False, str(exc))
+                n_fail += len(idxs)
+                file_results.append({
+                    "file": src_name, "ok": False, "rows": 0, "cells": 0,
+                    "totals": 0, "entries": len(idxs), "error": str(exc),
+                    "rescue": "",
+                })
+                # Fase FAILED utk file ini (file lain tetap diproses —
+                # kontrak: gagal satu file tak menghentikan batch).
+                self._emit_stage(self._stage_payload(
+                    phase="FAILED", current_file=src_name,
+                    file_index=fi, total_files=total_files,
+                    processed_entries=n_ok + n_fail,
+                    total_entries=total_entries_all,
+                    processed_rows=base_rows, total_rows=total_rows_all,
+                    processed_cells=base_cells, total_cells=total_cells_all,
+                    message=f"GAGAL '{src_name}': "
+                            f"{str(exc).splitlines()[0][:120]}"))
+            except Exception as exc:  # noqa: BLE001 — error ke UI, bukan crash
+                msg = f"{type(exc).__name__}: {exc}"
+                for i in idxs:
+                    self.progress.emit(i, False, msg)
+                n_fail += len(idxs)
+                file_results.append({
+                    "file": src_name, "ok": False, "rows": 0, "cells": 0,
+                    "totals": 0, "entries": len(idxs), "error": msg,
+                    "rescue": "",
+                })
+                self._emit_stage(self._stage_payload(
+                    phase="FAILED", current_file=src_name,
+                    file_index=fi, total_files=total_files,
+                    processed_entries=n_ok + n_fail,
+                    total_entries=total_entries_all,
+                    processed_rows=base_rows, total_rows=total_rows_all,
+                    processed_cells=base_cells, total_cells=total_cells_all,
+                    message=f"GAGAL '{src_name}': {msg[:120]}"))
+            else:
+                base_rows += rows_f
+                base_cells += cells_f
+                files_done += 1
+
+        duration = time.perf_counter() - t0
+        files_failed = sum(1 for fr in file_results if not fr["ok"])
+        if cancelled:
+            self._emit_stage(self._stage_payload(
+                phase="CANCELLED",
+                processed_entries=n_ok + n_fail,
+                total_entries=total_entries_all,
+                processed_rows=base_rows, total_rows=total_rows_all,
+                processed_cells=base_cells, total_cells=total_cells_all,
+                percent=100.0,
+                message=f"Batch DIBATALKAN — {n_ok} tersimpan, sisanya "
+                        f"tetap pending (bisa diproses ulang)."),
+                force=True)
+        elif n_fail:
+            # Terminal FAILED: ada kegagalan (parsial/total) — fase
+            # terakhir BUKAN completed (anti sukses palsu).
+            self._emit_stage(self._stage_payload(
+                phase="FAILED",
+                processed_entries=n_ok + n_fail,
+                total_entries=total_entries_all,
+                processed_rows=base_rows, total_rows=total_rows_all,
+                processed_cells=base_cells, total_cells=total_cells_all,
+                percent=100.0,
+                message=f"Batch selesai DGN KEGAGALAN — {n_ok} tersimpan, "
+                        f"{n_fail} gagal ({files_failed} file) dalam "
+                        f"{duration:.1f}s. Lihat kolom Status / panel "
+                        f"hasil."),
+                force=True)
+        else:
+            self._emit_stage(self._stage_payload(
+                phase="COMPLETED",
+                processed_entries=n_ok + n_fail,
+                total_entries=total_entries_all,
+                processed_rows=base_rows, total_rows=total_rows_all,
+                processed_cells=base_cells, total_cells=total_cells_all,
+                percent=100.0,
+                message=f"Batch selesai — {n_ok} koreksi tersimpan "
+                        f"({base_rows} baris, {base_cells} sel) "
+                        f"dalam {duration:.1f}s."),
+                force=True)
         self.done.emit(n_ok, n_fail)
+        self.summary.emit({
+            "status": "cancelled" if cancelled else (
+                "failed" if n_fail else "completed"),
+            "files_processed": files_done,
+            "files_failed": files_failed,
+            "entries_ok": n_ok,
+            "entries_failed": n_fail,
+            "entries_pending": total_entries_all - n_ok - n_fail,
+            "rows_written": base_rows,
+            "cells_written": base_cells,
+            "totals_updated": sum(fr.get("totals", 0) for fr in file_results),
+            "duration_s": duration,
+            "file_results": file_results,
+        })
 
 
 class FolderScanWorker(QThread):
