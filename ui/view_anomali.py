@@ -1009,7 +1009,11 @@ class DetailPanel(Card):
                     f"  baris Excel: {rows_txt} ({len(src_rows)} anggota grup)\n"
                     f"Nilai per hari di pop-up = JUMLAH seluruh anggota.\n"
                     f"Saat menampung, Anda memilih SATU baris sumber\n"
-                    f"penerima koreksi — anggota lain TIDAK diubah.\n\n"
+                    f"penerima koreksi — dialog menampilkan nilai AKTUAL\n"
+                    f"tiap anggota utk hari yg diubah (v2.22.1) sehingga\n"
+                    f"pilihan tak perlu menebak; anggota lain TIDAK diubah,\n"
+                    f"dan nilai lama→baru di staging = nilai BARIS\n"
+                    f"(bukan jumlah grup).\n\n"
                     f"Setelah ditampung, tab pindah otomatis ke Update nilai.\n"
                     f"Klik 'Proses semua' di sana utk tulis sekaligus.")
         else:
@@ -1376,6 +1380,44 @@ class DetailPanel(Card):
                 "ensure_rekap_header.", src_row, len(idx))
         return idx[0]
 
+    def _member_day_values(self, src_rows: list[int],
+                           days: list[str]) -> dict[int, dict[str, float]]:
+        """v2.22.1 — nilai hari TERKINI per baris anggota grup (dari ctx.df).
+
+        Dipakai _on_stage_edits utk melengkapi semantik edit grup: nilai
+        yang tampil di pop-up = JUMLAH anggota, tapi koreksi ditulis ke
+        SATU baris — user berhak tahu nilai AKTUAL baris tsb (bukan
+        jumlah) sebelum memilih, dan entry staging membawa nilai-lama
+        level BARIS (bukan jumlah grup) supaya tabel Update nilai
+        menampilkan lama→baru yang SESUNGGUHNYA ditulis ke Excel.
+
+        Return {row: {day: float}}; baris tanpa mapping / df tak tersedia
+        → kosong (caller fallback ke nilai agregat lama — jujur
+        ditandai). Kosong/None → 0.0 (konsistensi TOTAL sum hari).
+        """
+        df = getattr(self._ctx, "df", None)
+        if df is None or df.empty or SRC_ROW_COL not in df.columns:
+            return {}
+        col = df[SRC_ROW_COL]
+        if not pd.api.types.is_numeric_dtype(col):
+            return {}
+        out: dict[int, dict[str, float]] = {}
+        for r in src_rows:
+            mask = col == int(r)
+            if not mask.any():
+                continue  # tak ketemu → fallback agregat utk baris ini
+            lbl = df.index[mask][0]
+            vals: dict[str, float] = {}
+            for day in days:
+                if day in df.columns:
+                    v = df.at[lbl, day]
+                    try:
+                        vals[day] = 0.0 if v is None or v != v else float(v)
+                    except (TypeError, ValueError):
+                        vals[day] = 0.0
+            out[int(r)] = vals
+        return out
+
     def _on_stage_edits(self) -> None:
         """v2.19.5 — Handler klik "➡ Pindah ke tab Update nilai".
 
@@ -1467,7 +1509,23 @@ class DetailPanel(Card):
         # SATU baris sumber penerima koreksi; anggota lain tak disentuh.
         if len(src_rows) > 1:
             from PySide6.QtWidgets import QInputDialog
-            items = [f"Baris Excel #{r}" for r in src_rows]
+            # v2.22.1 — SEMANTIK TUNTAS: tampilkan nilai AKTUAL tiap
+            # anggota utk hari yang diedit (pop-up hanya menampilkan
+            # JUMLAH anggota — memilih tanpa tahu nilai per-baris =
+            # menebak). Item: "Baris Excel #12 — h5=40, h13=0".
+            member_vals = self._member_day_values(
+                src_rows, [str(d) for d in day_edits])
+            days_sorted = sorted(day_edits, key=lambda d: int(d))
+            items = []
+            for r in src_rows:
+                vals = member_vals.get(r)
+                if vals is None:
+                    items.append(f"Baris Excel #{r} — nilai per-baris "
+                                 f"tak tersedia")
+                else:
+                    detail = ", ".join(
+                        f"h{d}={vals.get(d, 0.0):g}" for d in days_sorted)
+                    items.append(f"Baris Excel #{r} — {detail}")
             choice, ok = QInputDialog.getItem(
                 self, "Pilih baris sumber",
                 f"Grup ini memiliki {len(src_rows)} baris sumber "
@@ -1476,14 +1534,17 @@ class DetailPanel(Card):
                 f"program TIDAK bisa menebar koreksi otomatis antar "
                 f"anggota.\n\n"
                 f"Pilih SATU baris sumber yang menerima koreksi\n"
-                f"(anggota lain TIDAK diubah):",
+                f"(anggota lain TIDAK diubah):\n"
+                f"\nNilai AKTUAL tiap baris utk hari yang Anda ubah "
+                f"tertera\npada pilihan di bawah (h5 = hari ke-5, dst).",
                 items, 0, False)
             if not ok:
                 self._ctx.set_status(
                     "Tampung koreksi dibatalkan (belum pilih baris).", "info")
                 return
             try:
-                chosen_row = int(str(choice).rsplit("#", 1)[1])
+                chosen_row = int(str(choice).rsplit("#", 1)[1].split(
+                    "—")[0].strip())
             except (IndexError, ValueError):
                 QMessageBox.warning(
                     self, "Baris tidak valid",
@@ -1494,7 +1555,26 @@ class DetailPanel(Card):
                     self, "Baris tidak valid",
                     f"Baris #{chosen_row} bukan anggota grup ini.")
                 return
+            # v2.22.1 — REBASE nilai-lama ke LEVEL BARIS TERPILIH:
+            # entry staging harus menampilkan lama→baru yang BENAR-BENAR
+            # ditulis ke Excel (nilai baris #N, bukan jumlah grup). Tanpa
+            # ini tabel Update nilai menampilkan "100 → 55" padahal
+            # tulisan sesungguhnya "40 → 55" — display menipu.
+            all_members = list(src_rows)
+            chosen_vals = member_vals.get(chosen_row)
+            if chosen_vals:
+                for d in list(day_orig):
+                    if d in chosen_vals:
+                        day_orig[d] = chosen_vals[d]
             src_rows = [chosen_row]
+            group_ctx = {
+                "members": all_members,        # semua anggota grup asli
+                "chosen": chosen_row,          # penerima koreksi
+                "member_vals": member_vals,    # nilai per-baris per-hari
+                "rebased": chosen_vals is not None,
+            }
+        else:
+            group_ctx = None
 
         def _s(name: str) -> str:
             v = rec.get(name) if rec is not None else None
@@ -1517,6 +1597,45 @@ class DetailPanel(Card):
             f"  Hari {d}: {fmt_cell(day_orig.get(d, 0.0))} → "
             f"{fmt_color_styled_write_day_value(day_edits[d])}"
             for d in sorted(day_edits, key=int))
+        # v2.22.1 — blok semantik grup: eksplisitkan PENERIMA koreksi +
+        # dampak total grup (nilai yang diedit di pop-up = jumlah grup;
+        # tulisan = nilai mutlak baris terpilih — tanpa blok ini user
+        # bisa mengira "mengubah total grup").
+        group_note = ""
+        if group_ctx is not None:
+            others = [r for r in group_ctx["members"]
+                      if r != group_ctx["chosen"]]
+            mvals = group_ctx["member_vals"]
+            lines = [f"  Penerima koreksi: baris Excel "
+                     f"#{group_ctx['chosen']} (grup "
+                     f"{len(group_ctx['members'])} anggota)"]
+            if group_ctx["rebased"]:
+                for d in sorted(day_edits, key=int):
+                    new_v = float(day_edits[d])
+                    row_old = (mvals.get(group_ctx["chosen"], {})
+                               .get(d, 0.0))
+                    grp_old = row_old + sum(
+                        (mvals.get(r, {}).get(d, 0.0) for r in others),
+                        0.0)
+                    # anggota tanpa mapping df → pakai selisih agregat
+                    # (jumlah grup diketahui dari day_orig pra-rebase? tak
+                    # disimpan — jujur: hanya tampil bila SEMUA anggota
+                    # terpetakan).
+                    if len(mvals) >= len(group_ctx["members"]):
+                        grp_new = grp_old - row_old + new_v
+                        lines.append(
+                            f"  Hari {d}: baris #{group_ctx['chosen']} "
+                            f"{row_old:g} → {new_v:g} · total grup "
+                            f"{grp_old:g} → {grp_new:g}")
+                lines.append(
+                    "  (anggota lain TIDAK diubah — nilai lama di atas "
+                    "= nilai BARIS, bukan jumlah grup)")
+            else:
+                lines.append(
+                    "  (nilai per-baris tak tersedia dari dataset — nilai "
+                    "lama yang ditampilkan = JUMLAH grup; tulisan ke Excel "
+                    "= nilai mutlak baris terpilih)")
+            group_note = "\n".join(lines) + "\n\n"
         from pathlib import Path
         # 3. Konfirmasi tampung (BELUM tulis Excel — aman dibatalkan).
         confirm = QMessageBox(self)
@@ -1528,6 +1647,7 @@ class DetailPanel(Card):
             f"  Baris Excel: {rows_txt}\n"
             f"  Item: {label}\n\n"
             f"Perubahan:\n{changes_txt}\n\n"
+            f"{group_note}"
             f"Koreksi BELUM ditulis ke file Excel — ditampung dulu di\n"
             f"tab Update nilai. Kumpulkan koreksi lain, lalu klik\n"
             f"'Proses semua' di tab Update nilai utk menulis sekaligus.")

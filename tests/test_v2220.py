@@ -837,6 +837,131 @@ class TestGroupConsistency:
             "entry hanya membawa baris TERPILIH — bukan semua anggota")
         panel.deleteLater()
 
+    def _panel_group_fixture(self, ctx, src_path, rows, day_vals):
+        """Panel + record grup multi-anggota + ctx.df ber-baris anggota
+        (nilai per-baris utk uji semantik v2.22.1)."""
+        _qapp()
+        import pandas as pd
+        from ui.view_anomali import DetailPanel
+        rec = pd.Series({
+            "NAMA RESTO": "R1", "NAMA BARANG": "AYAM", "JENIS": "WASTE",
+            "KETERANGAN": "Handling", "__SRC_ROWS": tuple(rows),
+            "ANOMALY STATUS": "Normal", "ANOMALY SCORE": 0, "5": 100.0,
+        })
+        # ctx.df: baris detail dgn __SRC_ROW + nilai hari per-baris
+        # (baris #10: h5=40; #12: h5=35; #15: h5=25 → jumlah grup 100).
+        df = pd.DataFrame({
+            "__SRC_ROW": rows,
+            "KETERANGAN": ["Handling"] * len(rows),
+            "NAMA BARANG": ["AYAM"] * len(rows),
+            "NAMA RESTO": ["R1"] * len(rows),
+            "JENIS": ["WASTE"] * len(rows),
+            "5": day_vals,
+        })
+        ctx.df = df
+        panel = DetailPanel(ctx)
+        panel.show_record(rec)
+        panel._cur_src_rows = list(rows)
+        panel._cur_rec = rec
+
+        class FakeSP:
+            def __init__(self, v):
+                self._v = v
+
+            def value(self):
+                return self._v
+
+            def setEnabled(self, b):
+                pass
+
+        panel._day_orig = {"5": 100.0}
+        panel._day_edits = {"5": FakeSP(55.0)}
+        return panel
+
+    def test_panel_grup_dialog_tampil_nilai_per_baris(self, tmp_path,
+                                                      monkeypatch):
+        """v2.22.1 — dialog pilih baris MENAMPILKAN nilai AKTUAL tiap
+        anggota utk hari yang diedit (h5=40 dst) — pilihan tanpa tebak."""
+        from PySide6.QtWidgets import QInputDialog
+        from ui.state import AppContext
+        captured = {}
+
+        def fake_getitem(parent, title, label, items, cur, editable):
+            captured["items"] = list(items)
+            return items[1], True  # pilih baris kedua (#12)
+
+        monkeypatch.setattr(QInputDialog, "getItem", fake_getitem)
+        _suppress_msgbox(monkeypatch)
+        src_path = str(tmp_path / "REKAP MENTAH_TEGAR.xlsx")
+        ctx = AppContext({})
+        ctx.summary = {"workbook_path": src_path}
+        panel = self._panel_group_fixture(ctx, src_path, [10, 12, 15],
+                                          [40.0, 35.0, 25.0])
+        try:
+            panel._on_stage_edits()
+            assert ctx.pending_count() == 1
+            items = captured["items"]
+            assert len(items) == 3
+            assert "h5=40" in items[0], items
+            assert "h5=35" in items[1], items
+            assert "h5=25" in items[2], items
+        finally:
+            panel.deleteLater()
+
+    def test_panel_grup_nilai_lama_rebase_baris_terpilih(self, tmp_path,
+                                                          monkeypatch):
+        """v2.22.1 — SEMANTIK TUNTAS: day_orig entry = nilai AKTUAL baris
+        TERPILIH (bukan jumlah grup) — tabel Update nilai menampilkan
+        lama→baru yang benar-benar ditulis ke Excel (35 → 55, bukan
+        100 → 55)."""
+        from PySide6.QtWidgets import QInputDialog
+        from ui.state import AppContext
+        monkeypatch.setattr(
+            QInputDialog, "getItem",
+            lambda *a, **kw: (a[3][1], True))  # items index → #12
+        _suppress_msgbox(monkeypatch)
+        src_path = str(tmp_path / "REKAP MENTAH_TEGAR.xlsx")
+        ctx = AppContext({})
+        ctx.summary = {"workbook_path": src_path}
+        panel = self._panel_group_fixture(ctx, src_path, [10, 12, 15],
+                                          [40.0, 35.0, 25.0])
+        try:
+            panel._on_stage_edits()
+            e = ctx.pending_updates[0]
+            assert e["src_rows"] == [12]
+            assert e["day_orig"]["5"] == 35.0, (
+                "nilai lama harus nilai BARIS #12 (35) — bukan jumlah "
+                f"grup (100): {e['day_orig']}")
+            assert e["day_edits"]["5"] == 55.0
+        finally:
+            panel.deleteLater()
+
+    def test_panel_grup_fallback_tanpa_df_jujur(self, tmp_path,
+                                                 monkeypatch):
+        """ctx.df tak tersedia → nilai per-baris tak terpetakan —
+        fallback jujur: day_orig tetap jumlah grup (perilaku lama),
+        tulisan ke Excel tetap nilai mutlak baris (worker+writer
+        membaca nilai lama sebenarnya dari XML sumber)."""
+        from PySide6.QtWidgets import QInputDialog
+        from ui.state import AppContext
+        monkeypatch.setattr(
+            QInputDialog, "getItem",
+            lambda *a, **kw: ("Baris Excel #10", True))
+        _suppress_msgbox(monkeypatch)
+        src_path = str(tmp_path / "REKAP MENTAH_TEGAR.xlsx")
+        ctx = AppContext({})
+        ctx.summary = {"workbook_path": src_path}
+        panel = self._panel_group_fixture(ctx, src_path, [10, 12],
+                                          [40.0, 35.0])
+        ctx.df = None  # df hilang — fallback
+        try:
+            panel._on_stage_edits()
+            e = ctx.pending_updates[0]
+            assert e["src_rows"] == [10]
+            assert e["day_orig"]["5"] == 100.0  # agregat (fallback jujur)
+        finally:
+            panel.deleteLater()
+
     def test_panel_multi_baris_dialog_batal(self, tmp_path, monkeypatch):
         """Dialog pilihan baris dibatalkan → TIDAK ada entry ditampung."""
         _qapp()
