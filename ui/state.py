@@ -461,20 +461,35 @@ class AppContext(QObject):
     # v2.19.5 — PENDING UPDATES (staging koreksi, tab Update nilai)
     # ------------------------------------------------------------
     def add_update(self, entry: dict) -> int:
-        """Tambah satu entry koreksi pending ke antrian staging.
+        """Tambah satu entry operasi pending ke antrian staging.
 
-        entry dict kontrak (dipasang DetailPanel._on_stage_edits):
+        entry dict kontrak (dipasang DetailPanel._on_stage_edits /
+        TransferKetDialog — v2.23.0 dua jenis operasi):
+        **op** (v2.23.0): 'update' (default — kontrak lama, koreksi nilai
+        hari) ATAU 'transfer' (Pindah Keterangan — pindah nilai penuh sel
+        sumber ke baris KETERANGAN tujuan). Field umum:
           source    : str path file Excel sumber (REKAP MENTAH).
-          src_rows  : list[int] nomor baris fisik sheet (anggota grup).
+          src_rows  : list[int] SATU nomor baris fisik sumber (grup
+                      multi-baris sudah diselesaikan pop-up — worker
+                      menolak >1 baris).
+          label     : str ringkas (mis. "Handling · AYAM · R1").
+          jenis/barang/resto : str komponen label.
+          keterangan : str (update: keterangan grup; transfer: = ket_asal).
+          added_at  : str timestamp (default diisi di sini).
+
+        Entry op='update' (kontrak v2.19.5/v2.22.0):
           day_edits : dict[str, float] hari→nilai-baru.
           day_orig  : dict[str, float] hari→nilai-lama (utk tampilan).
-          label     : str ringkas (mis. "Handling · AYAM · R1" —
-                      keterangan·barang·resto sejak v2.21.1).
-          jenis/barang/resto : str komponen label.
-          keterangan : str alasan grup (v2.21.1 — kolom 'Keterangan'
-                      tab Update nilai; fallback = nilai JENIS utk
-                      baris ber-keterangan kosong).
-          added_at  : str timestamp.
+
+        Entry op='transfer' (v2.23.0 — spec E/F):
+          ket_asal   : str KETERANGAN asal (kanonik workbook).
+          ket_tujuan : str KETERANGAN tujuan (≠ asal — J.1).
+          days       : dict[str, float] hari→nilai-sumber PENUH yg
+                       dipindah (> 0; 0 = no-op J.4).
+          target_row : int | None — preferensi baris tujuan (dari
+                       dialog; writer re-validasi saat menulis — J.8).
+          target_vals: dict[str, float] | None — preview nilai tujuan
+                       saat staging (deteksi stale J.8 oleh writer).
 
         Return index entry di pending_updates (utk highlight baris baru).
         Pancar update_staged (MainWindow → pindah tab Update nilai) +

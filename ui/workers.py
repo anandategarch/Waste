@@ -489,7 +489,8 @@ class BatchUpdateWorker(QThread):
     # ----------------------------------------------------------------
     def run(self) -> None:  # noqa: C901 — orkestrasi multi-fase (kontrak worker)
         from waste_anomaly.source_writer import (
-            SourceWriteCancelled, SourceWriteError, write_day_edits_batch)
+            SourceWriteCancelled, SourceWriteError, write_day_edits_batch,
+            write_update_ops)
         t0 = time.perf_counter()
         entries = self._entries
         todo = [(i, e) for i, e in enumerate(entries)
@@ -502,33 +503,36 @@ class BatchUpdateWorker(QThread):
         self._emit_stage(self._stage_payload(
             phase="VALIDATING",
             total_entries=len(todo),
-            message=f"Memeriksa {len(todo)} koreksi staging…"))
+            message=f"Memeriksa {len(todo)} operasi staging…"))
 
         # ---- 1) Pre-validasi entry + GUARD grup multi-baris ----
+        # v2.23.0 — dua jenis operasi: "update nilai" (op kosong/'update',
+        # kontrak lama) dan "transfer" (op='transfer' — Pindah Keterangan;
+        # nilai penuh sel sumber dipindah ke baris KETERANGAN tujuan).
         valid: list[tuple[int, dict]] = []
         for i, e in todo:
+            op = str(e.get("op") or "update").lower()
             source = e.get("source")
             src_rows = e.get("src_rows") or []
-            day_edits = e.get("day_edits") or {}
-            if not source or not src_rows or not day_edits:
+            if not source or not src_rows:
                 n_fail += 1
                 self.progress.emit(
-                    i, False, "Entry tidak lengkap (source/src_rows/day_edits).")
+                    i, False,
+                    "Entry tidak lengkap (source/src_rows kosong).")
                 continue
             if len(src_rows) > 1:
                 # v2.22.0 — anti korupsi grup: nilai agregat TIDAK
-                # ditulis identik ke semua anggota (audit 3a). Pop-up
-                # kini meminta pilihan baris sumber saat menampung;
-                # entry lama multi-baris ditolak jujur utk di-stage ulang.
+                # ditulis identik ke semua anggota. Pop-up (nilai maupun
+                # transfer) meminta PILIHAN SATU baris sumber; entry lama
+                # multi-baris ditolak jujur utk di-stage ulang.
                 rows_txt = ", ".join(f"#{r}" for r in src_rows)
                 n_fail += 1
                 self.progress.emit(
                     i, False,
                     f"Entry grup multi-baris ({rows_txt}) DITOLAK — nilai "
-                    f"agregat ambigu (pop-up menampilkan JUMLAH grup; "
-                    f"menulis nilai sama ke semua baris = menggandakan "
-                    f"total). Buka pop-up detail lagi dan pilih SATU "
-                    f"baris sumber saat menampung koreksi.")
+                    f"agregat ambigu (pop-up hanya menampilkan JUMLAH "
+                    f"anggota). Buka pop-up detail lagi dan pilih SATU "
+                    f"baris sumber saat menampung.")
                 continue
             try:
                 int(src_rows[0])
@@ -536,6 +540,45 @@ class BatchUpdateWorker(QThread):
                 n_fail += 1
                 self.progress.emit(i, False, f"src_row invalid: {src_rows[0]!r}")
                 continue
+            if op == "transfer":
+                # Validasi struktur entry transfer (Pindah Keterangan).
+                ket_asal = str(e.get("ket_asal") or "").strip()
+                ket_tujuan = str(e.get("ket_tujuan") or "").strip()
+                days = e.get("days") or {}
+                problems: list[str] = []
+                if not ket_asal or not ket_tujuan:
+                    problems.append("ket_asal/ket_tujuan kosong")
+                elif ket_asal.strip().casefold() == ket_tujuan.strip().casefold():
+                    problems.append("KETERANGAN asal = tujuan (tidak boleh)")
+                if not days:
+                    problems.append("days kosong (tidak ada hari dipilih)")
+                for d, v in days.items():
+                    ds = str(d).strip()
+                    if ds not in {str(x) for x in range(1, 32)}:
+                        problems.append(f"hari {d!r} di luar 1-31")
+                        break
+                    try:
+                        fv = float(v)
+                    except (TypeError, ValueError):
+                        problems.append(f"nilai hari {ds} bukan numerik")
+                        break
+                    if fv != fv or fv < 0:
+                        problems.append(f"nilai hari {ds} negatif/NaN")
+                        break
+                if problems:
+                    n_fail += 1
+                    self.progress.emit(
+                        i, False,
+                        f"Entry transfer tidak valid: {'; '.join(problems)}. "
+                        f"Buang entry ini lalu tampung ulang via pop-up "
+                        f"Pindah Keterangan.")
+                    continue
+            else:
+                if not (e.get("day_edits") or {}):
+                    n_fail += 1
+                    self.progress.emit(
+                        i, False, "Entry tidak lengkap (day_edits kosong).")
+                    continue
             valid.append((i, e))
         if not valid:
             self.done.emit(n_ok, n_fail)
@@ -544,6 +587,7 @@ class BatchUpdateWorker(QThread):
                 "files_processed": 0, "files_failed": 0,
                 "entries_ok": n_ok, "entries_failed": n_fail,
                 "rows_written": 0, "cells_written": 0, "totals_updated": 0,
+                "transfers_ok": 0, "transfers_failed": 0, "rows_created": 0,
                 "duration_s": time.perf_counter() - t0,
                 "file_results": file_results,
             })
@@ -559,10 +603,16 @@ class BatchUpdateWorker(QThread):
         # ---- 3) Deteksi KONFLIK per file (sel sama, nilai beda) ----
         # Entry terlibat konflik GAGAL (pesan menyebut kedua nilai);
         # entry tak terlibat di file yang sama tetap diproses.
+        # Konflik terkait TRANSFER (sel sumber vs koreksi nilai / dua
+        # transfer tujuan beda / nilai berubah sejak staging) dideteksi
+        # ENGINE write_update_ops per-entry (dgn konteks file aktual) —
+        # di sini hanya konflik nilai-hari klasik v2.22.0.
         group_updates: dict[str, list[tuple[int, dict]]] = {}
         for canon, members in groups.items():
             cell_map: dict[tuple[int, str], list[tuple[float, int]]] = {}
             for i, e in members:
+                if str(e.get("op") or "update").lower() == "transfer":
+                    continue  # transfer: konfliknya dicek engine (J.7-J.10)
                 row = int(e["src_rows"][0])
                 for day, val in (e["day_edits"] or {}).items():
                     try:
@@ -596,18 +646,39 @@ class BatchUpdateWorker(QThread):
         per_file: list[tuple[str, list[tuple[int, dict]]]] = list(
             group_updates.items())
         merged_cache: dict[str, dict[int, dict[str, float]]] = {}
+        transfers_cache: dict[str, list[dict]] = {}
         for canon, members in per_file:
             merged: dict[int, dict[str, float]] = {}
-            for _i, e in members:
+            transfers: list[dict] = []
+            for i, e in members:
                 row = int(e["src_rows"][0])
-                for day, val in (e["day_edits"] or {}).items():
-                    v = 0.0 if val is None else float(val)
-                    merged.setdefault(row, {})[str(day)] = v
+                if str(e.get("op") or "update").lower() == "transfer":
+                    days = {str(d): (0.0 if v is None else float(v))
+                            for d, v in (e.get("days") or {}).items()}
+                    transfers.append({
+                        "src_row": row,
+                        "ket_asal": str(e.get("ket_asal") or "").strip(),
+                        "ket_tujuan": str(e.get("ket_tujuan") or "").strip(),
+                        "days": days,
+                        "target_row": e.get("target_row"),
+                        "target_vals": e.get("target_vals") or None,
+                        "entry_ref": i,
+                    })
+                else:
+                    for day, val in (e["day_edits"] or {}).items():
+                        v = 0.0 if val is None else float(val)
+                        merged.setdefault(row, {})[str(day)] = v
             merged_cache[canon] = merged
+            transfers_cache[canon] = transfers
         total_files = len(per_file)
-        total_rows_all = sum(len(m) for m in merged_cache.values())
+        total_rows_all = sum(
+            len(m) for m in merged_cache.values()) + sum(
+            len(t) * 2 for t in transfers_cache.values())
         total_cells_all = sum(
-            sum(len(d) for d in m.values()) for m in merged_cache.values())
+            sum(len(d) for d in m.values()) for m in merged_cache.values()
+        ) + sum(
+            sum(len(t["days"]) for t in ts) * 2
+            for ts in transfers_cache.values())
         total_entries_all = len(todo)
         base_rows = 0
         base_cells = 0
@@ -620,10 +691,12 @@ class BatchUpdateWorker(QThread):
                 break
             src_name = Path(canon).name
             merged = merged_cache[canon]
+            transfers = transfers_cache[canon]
             updates = [{"src_row": r, "day_edits": dict(days)}
                        for r, days in sorted(merged.items())]
-            rows_f = len(merged)
-            cells_f = sum(len(d) for d in merged.values())
+            rows_f = len(merged) + sum(len(t["days"]) for t in transfers)
+            cells_f = (sum(len(d) for d in merged.values())
+                       + sum(len(t["days"]) for t in transfers) * 2)
             fctx = {
                 "current_file": src_name,
                 "file_index": fi,
@@ -637,16 +710,28 @@ class BatchUpdateWorker(QThread):
             }
             idxs = [i for i, _e in members]
             try:
-                result = write_day_edits_batch(
-                    canon, updates,
-                    progress_callback=self._emit_stage,
-                    cancel_check=lambda: self._cancel,
-                    logger=None, backup=False, file_context=fctx)
+                if transfers:
+                    # v2.23.0 — file dgn TRANSFER (murni atau campuran dgn
+                    # koreksi nilai): SATU transaksi via engine umum.
+                    result = write_update_ops(
+                        canon, day_updates=updates, transfers=transfers,
+                        progress_callback=self._emit_stage,
+                        cancel_check=lambda: self._cancel,
+                        logger=None, backup=False, file_context=fctx)
+                else:
+                    # Jalur nilai murni — engine v2.22.0 (kontrak lama).
+                    result = write_day_edits_batch(
+                        canon, updates,
+                        progress_callback=self._emit_stage,
+                        cancel_check=lambda: self._cancel,
+                        logger=None, backup=False, file_context=fctx)
                 # Entry ditandai done HANYA setelah verifikasi final
-                # (write_day_edits_batch sudah memverifikasi sebelum
-                # return — kontrak anti sukses palsu).
+                # (engine memverifikasi sebelum return — kontrak anti
+                # sukses palsu).
                 for i in idxs:
                     e = entries[i]
+                    if str(e.get("op") or "update").lower() == "transfer":
+                        continue  # transfer: ditandai via transfer_results
                     n_days = len(e.get("day_edits") or {})
                     row = e.get("src_rows", [None])[0]
                     self.progress.emit(
@@ -655,12 +740,49 @@ class BatchUpdateWorker(QThread):
                         f"terverifikasi ({result['cells_written']} sel, "
                         f"{result['totals_updated']} TOTAL, "
                         f"{result['duration_s']:.1f}s).")
-                n_ok += len(idxs)
+                    n_ok += 1
+                # v2.23.0 — hasil per-entry TRANSFER (done/gagal jujur:
+                # konflik J.7-J.10, no-op, baris tujuan ambigu, dst.).
+                for tr_res in result.get("transfer_results", []):
+                    i = tr_res.get("entry_ref")
+                    if not isinstance(i, int) or not (
+                            0 <= i < len(entries)):
+                        continue
+                    if tr_res.get("ok"):
+                        n_ok += 1
+                        if tr_res.get("noop"):
+                            msg = ("No-op: nilai sumber 0 / duplikat — "
+                                   "tidak ada yang perlu dipindahkan "
+                                   "(file tidak diubah oleh entry ini).")
+                        else:
+                            tgt = tr_res.get("target_row")
+                            tgt_txt = (f"baris #{tgt}" if tgt else "?")
+                            if tr_res.get("new_row"):
+                                tgt_txt = (f"BARIS BARU #{tgt} (dibuat "
+                                           f"— identitas sama, KETERANGAN "
+                                           f"tujuan)")
+                            moved = tr_res.get("days_moved", 0)
+                            msg = (f"Pindah Keterangan tersimpan & "
+                                   f"terverifikasi: {moved} hari → "
+                                   f"{tgt_txt} ({result['duration_s']:.1f}s).")
+                        self.progress.emit(i, True, msg)
+                    else:
+                        n_fail += 1
+                        self.progress.emit(
+                            i, False,
+                            str(tr_res.get("error") or "Transfer gagal."))
+                n_tr_failed = sum(
+                    1 for tr in result.get("transfer_results", [])
+                    if not tr.get("ok"))
                 file_results.append({
                     "file": src_name, "ok": True,
-                    "rows": rows_f, "cells": cells_f,
+                    "rows": result.get("rows_written", rows_f),
+                    "cells": result.get("cells_written", cells_f),
                     "totals": result.get("totals_updated", 0),
                     "entries": len(idxs), "error": "", "rescue": "",
+                    "transfers_ok": result.get("transfers_ok", 0),
+                    "transfers_failed": n_tr_failed,
+                    "rows_created": result.get("rows_created", 0),
                 })
             except SourceWriteCancelled:
                 cancelled = True
@@ -723,6 +845,11 @@ class BatchUpdateWorker(QThread):
 
         duration = time.perf_counter() - t0
         files_failed = sum(1 for fr in file_results if not fr["ok"])
+        n_transfers_ok = sum(fr.get("transfers_ok", 0)
+                             for fr in file_results)
+        n_transfers_failed = sum(fr.get("transfers_failed", 0)
+                                  for fr in file_results)
+        rows_created = sum(fr.get("rows_created", 0) for fr in file_results)
         if cancelled:
             self._emit_stage(self._stage_payload(
                 phase="CANCELLED",
@@ -757,8 +884,9 @@ class BatchUpdateWorker(QThread):
                 processed_rows=base_rows, total_rows=total_rows_all,
                 processed_cells=base_cells, total_cells=total_cells_all,
                 percent=100.0,
-                message=f"Batch selesai — {n_ok} koreksi tersimpan "
-                        f"({base_rows} baris, {base_cells} sel) "
+                message=f"Batch selesai — {n_ok} operasi tersimpan "
+                        f"({base_rows} baris, {base_cells} sel, "
+                        f"{rows_created} baris baru) "
                         f"dalam {duration:.1f}s."),
                 force=True)
         self.done.emit(n_ok, n_fail)
@@ -773,6 +901,9 @@ class BatchUpdateWorker(QThread):
             "rows_written": base_rows,
             "cells_written": base_cells,
             "totals_updated": sum(fr.get("totals", 0) for fr in file_results),
+            "transfers_ok": n_transfers_ok,
+            "transfers_failed": n_transfers_failed,
+            "rows_created": rows_created,
             "duration_s": duration,
             "file_results": file_results,
         })

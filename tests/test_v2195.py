@@ -404,8 +404,10 @@ class TestDetailPanelStage:
 class TestUpdateView:
     def test_refresh_menampilkan_baris_staging(self):
         """ctx.add_update → UpdateView.refresh menampilkan baris dgn
-        kolom file/keterangan/item/resto/hari/status (v2.21.1 kolom
-        'Keterangan' disisip setelah 'File sumber' — index 2)."""
+        kolom jenis/file/keterangan/item/resto/detail/status (v2.23.0 —
+        10 kolom: 'Jenis' disisip di depan [Update nilai / Pindah
+        Keterangan], 'Detail nilai' menggantikan 'Hari (lama → baru)';
+        v2.21.1 kolom 'Keterangan' tetap ada setelah Resto)."""
         _qapp()
         from ui.state import AppContext
         from ui.view_update import UpdateView
@@ -422,14 +424,38 @@ class TestUpdateView:
             # updates_changed memicu refresh (connected di __init__).
             _qapp().processEvents()
             assert view._table.rowCount() == 1
-            # Kolom File = nama file saja.
-            assert view._table.item(0, 1).text() == "REKAP MENTAH_TEGAR.xlsx"
-            # v2.21.1 — kolom Keterangan (index 2).
-            assert view._table.item(0, 2).text() == "Handling"
-            # Kolom Item = "WASTE · AYAM" (index 3).
+            # v2.23.0 — kolom Jenis (index 1) = Update nilai (entry tanpa
+            # 'op' = kontrak lama).
+            assert view._table.item(0, 1).text() == "↧ Update nilai"
+            # Kolom File (index 2) = nama file saja.
+            assert view._table.item(0, 2).text() == "REKAP MENTAH_TEGAR.xlsx"
+            # Kolom Item (index 3) = "WASTE · AYAM".
             assert "AYAM" in view._table.item(0, 3).text()
-            # Kolom Status = "⏳ Pending" (index 7).
-            assert "Pending" in view._table.item(0, 7).text()
+            # v2.21.1 — kolom Keterangan (index 5).
+            assert view._table.item(0, 5).text() == "Handling"
+            # Kolom Detail nilai (index 7) = lama → baru.
+            assert "100 → 55" in view._table.item(0, 7).text()
+            # Kolom Status (index 8) = "⏳ Pending".
+            assert "Pending" in view._table.item(0, 8).text()
+            # v2.23.0 — entry TRANSFER: jenis/keterangan/detail beda.
+            ctx.add_update({
+                "source": "/tmp/REKAP MENTAH_TEGAR.xlsx", "src_rows": [5],
+                "op": "transfer", "ket_asal": "Handling",
+                "ket_tujuan": "Over Stock", "days": {"7": 255.0},
+                "target_row": 2, "target_vals": {"7": 40.0},
+                "jenis": "WASTE", "barang": "AYAM", "resto": "R1",
+                "keterangan": "Handling",
+            })
+            _qapp().processEvents()
+            assert view._table.rowCount() == 2
+            assert view._table.item(1, 1).text() == "⇄ Pindah Keterangan"
+            assert view._table.item(1, 5).text() == "Handling → Over Stock"
+            assert view._table.item(1, 6).text() == "#5 → #2"
+            detail = view._table.item(1, 7).text()
+            assert "sumber 255 → 0" in detail and "40 → 295" in detail
+            # Checklist bertambah 2 tahap transfer (10 tahap aktif).
+            assert "resolve_src" in view._stage_labels
+            assert "resolve_tgt" in view._stage_labels
         finally:
             view.deleteLater()
 

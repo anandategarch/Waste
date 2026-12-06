@@ -290,8 +290,9 @@ class TestUpdateViewKeterangan:
         return e
 
     def test_kolom_keterangan_ada_dan_terisi(self):
-        """Tabel staging punya kolom 'Keterangan' (index 2, setelah
-        'File sumber') — entri beda klaster alasan kini TERBEDAKAN."""
+        """Tabel staging punya kolom 'Keterangan' (v2.23.0 index 5,
+        setelah Resto — layout 10 kolom dgn 'Jenis' di depan) — entri
+        beda klaster alasan kini TERBEDAKAN."""
         _qapp()
         from ui.state import AppContext
         from ui.view_update import UpdateView, _COLS
@@ -300,13 +301,13 @@ class TestUpdateViewKeterangan:
         view = UpdateView(ctx)
         try:
             assert "Keterangan" in _COLS
-            assert _COLS.index("Keterangan") == 2
+            assert _COLS.index("Keterangan") == 5
             assert view._table.columnCount() == len(_COLS)
-            assert view._table.item(0, 2).text() == "Handling"
+            assert view._table.item(0, 5).text() == "Handling"
             # Item tetap jenis · barang (index 3).
             assert "AYAM" in view._table.item(0, 3).text()
-            # Status index 7, Ditambahkan index 8.
-            assert "Pending" in view._table.item(0, 7).text()
+            # Status index 8, Ditambahkan index 9.
+            assert "Pending" in view._table.item(0, 8).text()
         finally:
             view.deleteLater()
 
@@ -322,8 +323,8 @@ class TestUpdateViewKeterangan:
                                    src_rows=[6]))
         view = UpdateView(ctx)
         try:
-            assert view._table.item(0, 2).text() == "Handling"
-            assert view._table.item(1, 2).text() == "Cancel Nota"
+            assert view._table.item(0, 5).text() == "Handling"
+            assert view._table.item(1, 5).text() == "Cancel Nota"
         finally:
             view.deleteLater()
 
@@ -339,7 +340,7 @@ class TestUpdateViewKeterangan:
         ctx.add_update(e)
         view = UpdateView(ctx)
         try:
-            assert view._table.item(0, 2).text() == ""
+            assert view._table.item(0, 5).text() == ""
         finally:
             view.deleteLater()
 

@@ -72,8 +72,9 @@ from pathlib import Path
 
 import pandas as pd
 from PySide6.QtCore import QEvent, QObject, QPoint, Qt, Signal
-from PySide6.QtGui import QAction
+from PySide6.QtGui import QAction, QColor
 from PySide6.QtWidgets import (
+    QCheckBox,
     QComboBox,
     QDialog,
     QDoubleSpinBox,
@@ -81,12 +82,15 @@ from PySide6.QtWidgets import (
     QFrame,
     QGridLayout,
     QHBoxLayout,
+    QHeaderView,
     QLabel,
     QMenu,
     QMessageBox,
     QPushButton,
     QScrollArea,
     QSpinBox,
+    QTableWidget,
+    QTableWidgetItem,
     QVBoxLayout,
     QWidget,
 )
@@ -600,6 +604,7 @@ class DetailPanel(Card):
         self._cur_src_row = None
         self._cur_src_rows = []
         self._save_btn = None
+        self._transfer_btn = None  # v2.23.0 — tombol Pindah Keterangan
         self._title.setText(self._PROMPT)
         old = self._content.layout()
         if old is not None:
@@ -648,6 +653,7 @@ class DetailPanel(Card):
         self._cur_src_row = None
         self._cur_src_rows = []
         self._save_btn = None
+        self._transfer_btn = None  # v2.23.0 — tombol Pindah Keterangan
         # Buang konten lama
         old = self._content.layout()
         if old is not None:
@@ -1028,6 +1034,46 @@ class DetailPanel(Card):
         save.clicked.connect(self._on_stage_edits)
         self._save_btn = save
         alay.addWidget(save)
+
+        # v2.23.0 — tombol PINDAH KETERANGAN (transfer nilai antar
+        # kategori): buka TransferKetDialog → entry staging op='transfer'
+        # (ditulis saat "Proses semua" di tab Update nilai — spec E).
+        # Kondisi aktif sama dgn tombol stage (file asli + mapping baris).
+        transfer = QPushButton("⇄ Pindah Keterangan (pindah nilai)")
+        transfer.setStyleSheet(
+            "QPushButton { background:#7c2d12; color:white; "
+            "font-weight:700; border:none; padding:8px 14px; "
+            "border-radius:5px; }"
+            "QPushButton:hover { background:#9a3412; }"
+            "QPushButton:disabled { background:#cbd5e1; color:#94a3b8; }")
+        if is_temp:
+            transfer.setEnabled(False)
+            transfer.setToolTip(
+                "Nonaktif — file sementara hasil gabungan folder (mode "
+                "Proses dari Folder).\nPilih file REKAP MENTAH asli via "
+                "tab Pipeline utk transfer permanen.")
+        elif src_rows and src_path:
+            transfer.setEnabled(True)
+            transfer.setToolTip(
+                "Pindahkan NILAI hari terpilih dari KETERANGAN baris ini "
+                "ke KETERANGAN lain\n(identitas barang·resto·JENIS·satuan·"
+                "source data sama).\n\n"
+                "  - Baris asal: nilai hari terpilih → 0.\n"
+                "  - Baris tujuan: nilai LAMA + dipindah (tidak ditimpa).\n"
+                "  - Baris tujuan belum ada → dibuat BARIS BARU.\n"
+                "  - TOTAL kedua baris dihitung ulang; JENIS/SATUAN/"
+                "SOURCE DATA tidak berubah.\n\n"
+                "Ditampung dulu ke tab Update nilai (BELUM ditulis ke "
+                "Excel) —\ndiproses saat klik 'Proses semua'.")
+        else:
+            transfer.setEnabled(False)
+            transfer.setToolTip(
+                f"Nonaktif — {'__SRC_ROW tidak ada di record' if not src_rows else 'workbook_path tidak ada'}.\n"
+                "Jalankan ulang pipeline supaya mapping baris Excel "
+                "terpasang.")
+        transfer.clicked.connect(self._on_transfer_ket)
+        self._transfer_btn = transfer
+        alay.addWidget(transfer)
 
         btns = QWidget()
         bl = QHBoxLayout(btns)
@@ -1684,6 +1730,69 @@ class DetailPanel(Card):
             f"[edit-pop-up] STAGE: {len(day_edits)} hari ke {rows_txt} "
             f"({label}) — total staging {n_total}.")
 
+    def _on_transfer_ket(self) -> None:
+        """v2.23.0 — Handler klik "⇄ Pindah Keterangan (pindah nilai)".
+
+        Buka TransferKetDialog (info identitas + pilih KETERANGAN tujuan
+        + pilih hari bernilai > 0 + preview tujuan lama → lama +
+        dipindah). OK → entry staging op='transfer' via ctx.add_update —
+        BELUM menulis ke Excel (ditulis saat "Proses semua" di tab
+        Update nilai — spec E.9/F)."""
+        if getattr(self, "_transfer_btn", None) is None:
+            return  # tombol mayat — jangan sentuh
+        src_path = (self._ctx.summary.get("workbook_path")
+                    if self._ctx.summary else None)
+        if _workbook_is_folder_temp(src_path):
+            QMessageBox.information(
+                self, "Transfer tidak tersedia",
+                "File ini adalah file SEMENTERARA hasil gabungan folder "
+                "(mode Proses dari Folder).\n\nTransfer Keterangan harus "
+                "ditulis ke file asli — pilih file REKAP MENTAH via tab "
+                "Pipeline.")
+            return
+        rec = getattr(self, "_cur_rec", None)
+        src_rows = list(getattr(self, "_cur_src_rows", []) or [])
+        if not src_rows and self._cur_src_row is not None:
+            src_rows = [int(self._cur_src_row)]
+        if not src_rows:
+            QMessageBox.warning(
+                self, "Tidak bisa transfer",
+                "Record ini tidak punya mapping baris Excel "
+                "(__SRC_ROW/__SRC_ROWS).\nJalankan ulang pipeline (tab "
+                "Pipeline → Mulai) supaya mapping terpasang.")
+            return
+        if not src_path or rec is None:
+            QMessageBox.warning(
+                self, "Tidak bisa transfer",
+                "Path file Excel sumber / record aktif tidak tersedia.\n"
+                "Jalankan ulang pipeline dari tab Pipeline.")
+            return
+        dlg = TransferKetDialog(self._ctx, rec, src_rows, str(src_path),
+                                parent=self)
+        dlg.exec()
+        entry = getattr(dlg, "entry", None)
+        dlg.deleteLater()
+        if not entry:
+            self._ctx.set_status("Transfer dibatalkan (belum "
+                                 "ditampung).", "info")
+            return
+        idx = self._ctx.add_update(entry)
+        n_total = self._ctx.pending_count()
+        n_days = len(entry.get("days") or {})
+        tgt_txt = (f"baris #{entry.get('target_row')}"
+                   if entry.get("target_row") else "baris baru")
+        self._ctx.set_status(
+            f"Transfer {n_days} hari ({entry.get('ket_asal', '')} → "
+            f"{entry.get('ket_tujuan', '')}, → {tgt_txt}) ditampung ke tab "
+            f"Update nilai (#{idx + 1} — total {n_total}). Klik 'Proses "
+            f"semua' di tab Update nilai utk menulis ke file Excel.",
+            "info")
+        self._ctx.log(
+            f"[transfer-ket] STAGE: {n_days} hari baris "
+            f"#{entry['src_rows'][0]} {entry.get('ket_asal', '')!r} → "
+            f"{entry.get('ket_tujuan', '')!r} ({entry.get('barang', '')} · "
+            f"{entry.get('resto', '')}) — total staging {n_total}.")
+
     def _on_save_done(self, result: dict) -> None:
         """Worker selesai SUKSES — update df + emit signal + dialog hasil.
 
@@ -1937,6 +2046,592 @@ class DetailDialog(QDialog):
             # pop-up BARU → pastikan terlihat di atas jendela lain
             # (TANPA mengambil fokus dari tabel pemanggil).
             self.raise_()
+
+
+# ============================================================
+# v2.23.0 — PINDAH KETERANGAN (transfer nilai antar kategori)
+# ============================================================
+# Permintaan user: "mengembangkan fitur Update Nilai agar selain
+# mengubah nilai, aplikasi juga dapat memindahkan nilai dari satu
+# KETERANGAN ke KETERANGAN lainnya … TRANSFER NILAI ANTAR
+# KETERANGAN" (bukan sekadar ganti teks kolom): nilai hari terpilih
+# pada baris asal dinol-kan dan DITAMBAHKAN ke baris identitas sama
+# ber-KETERANGAN tujuan (baris tujuan baru dibuat bila belum ada —
+# spec A/C/D).
+#
+# Identitas record (spec D — audit workbook aktual membuktikan):
+#   NAMA BARANG × NAMA RESTO × JENIS × SATUAN × SOURCE DATA.
+# KETERANGAN = kolom yg SENGAJA dibedakan asal↔tujuan (bukan identitas).
+# JENIS TIDAK PERNAH ikut berubah (SUSUT/TRIAL adalah nilai JENIS sah).
+
+# Kolom identitas utk pencarian baris tujuan (harus sinkron dgn
+# TRANSFER_IDENTITY_COLS di waste_anomaly/source_writer.py — writer
+# memvalidasi ulang saat menulis: J.7/J.8).
+_TR_IDENTITY_FIELDS = ("NAMA BARANG", "NAMA RESTO", "JENIS", "SATUAN",
+                       "SOURCE DATA")
+_TR_KET_COL = "KETERANGAN"
+
+
+def _tr_norm(v) -> str:
+    """Normalisasi teks utk pencocokan (strip + casefold + collapse)."""
+    if v is None:
+        return ""
+    s = str(v)
+    if s.lower() in ("nan", "none", "<na>"):
+        return ""
+    return " ".join(s.strip().casefold().split())
+
+
+def _tr_df_row(df: "pd.DataFrame | None", src_row: int):
+    """Cari baris df mentah dgn __SRC_ROW == src_row (return Series /
+    None — baris tak terpetakan / df tak tersedia)."""
+    if df is None or df.empty or SRC_ROW_COL not in df.columns:
+        return None
+    col = df[SRC_ROW_COL]
+    if not pd.api.types.is_numeric_dtype(col):
+        return None
+    mask = col == int(src_row)
+    if not mask.any():
+        return None
+    return df.loc[df.index[mask][0]]
+
+
+def _tr_identity(df_row: "pd.Series") -> dict:
+    """Nilai KANONIK kolom identitas dari satu baris df (teks asli
+    workbook dipertahankan — normalisasi hanya utk MEMBANDINGKAN)."""
+    out: dict[str, str] = {}
+    for f in _TR_IDENTITY_FIELDS:
+        v = df_row.get(f)
+        out[f] = "" if v is None or v != v else str(v).strip()
+    return out
+
+
+def _tr_identity_norm(identity: dict) -> tuple:
+    """Kunci identitas ternormalisasi (utk pencocokan)."""
+    return tuple(_tr_norm(identity.get(f, "")) for f in _TR_IDENTITY_FIELDS)
+
+
+def _tr_day_vals(df_row: "pd.Series") -> dict:
+    """Nilai hari 1-31 satu baris df: {day_str: float} (kosong/NaN → 0)."""
+    out: dict[str, float] = {}
+    for d in range(1, 32):
+        name = str(d)
+        if name in df_row.index:
+            v = df_row.get(name)
+            try:
+                out[name] = 0.0 if v is None or v != v else float(v)
+            except (TypeError, ValueError):
+                out[name] = 0.0
+        else:
+            out[name] = 0.0
+    return out
+
+
+def _tr_total(df_row: "pd.Series"):
+    """Nilai TOTAL baris (None bila kosong/non-numerik)."""
+    v = df_row.get("TOTAL")
+    try:
+        return None if v is None or v != v else float(v)
+    except (TypeError, ValueError):
+        return None
+
+
+def _tr_candidates(df: "pd.DataFrame | None", identity: dict,
+                   ket_tujuan_norm: str) -> list:
+    """Cari baris df dgn identitas sama + KETERANGAN == tujuan.
+
+    Kolom identitas yg ABSEN di df dikecualikan dr pencocokan (fallback
+    jujur — df format lain). Return list nomor baris Excel (__SRC_ROW)
+    urut naik. Kosong = baris tujuan belum ada (akan dibuat)."""
+    if df is None or df.empty or _TR_KET_COL not in df.columns:
+        return []
+    ket_norm = df[_TR_KET_COL].map(_tr_norm)
+    mask = ket_norm == ket_tujuan_norm
+    for f in _TR_IDENTITY_FIELDS:
+        if f not in df.columns:
+            continue
+        want = _tr_norm(identity.get(f, ""))
+        col = df[f]
+        if pd.api.types.is_numeric_dtype(col):
+            field_norm = col.map(lambda x: "" if x is None or x != x
+                                 else _tr_norm(x))
+        else:
+            field_norm = col.map(_tr_norm)
+        mask &= field_norm == want
+    if not mask.any():
+        return []
+    rows = df.loc[mask, SRC_ROW_COL] if SRC_ROW_COL in df.columns else []
+    out: list[int] = []
+    for v in rows:
+        try:
+            r = int(v)
+        except (TypeError, ValueError):
+            continue
+        out.append(r)
+    return sorted(set(out))
+
+
+def _tr_ket_options(df: "pd.DataFrame | None",
+                    exclude_norm: str) -> list:
+    """Daftar KETERANGAN unik kanonik (frekuensi turun) — nilai asal
+    dikecualikan (J.1: asal ≠ tujuan). Dipakai combo tujuan dialog."""
+    if df is None or df.empty or _TR_KET_COL not in df.columns:
+        return []
+    col = df[_TR_KET_COL]
+    counts: "OrderedDict[str, int]" = OrderedDict()
+    for v in col:
+        s = "" if v is None or v != v else str(v).strip()
+        if not s or s.lower() == "nan":
+            continue
+        counts[s] = counts.get(s, 0) + 1
+    opts = [k for k in counts if _tr_norm(k) != exclude_norm]
+    # urut frekuensi turun lalu abjad (stabil & prediktabel)
+    opts.sort(key=lambda k: (-counts[k], k.casefold()))
+    return opts
+
+
+def _tr_fmt_num(v) -> str:
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return str(v) if v is not None else ""
+    if f.is_integer():
+        return str(int(f))
+    return f"{f:.2f}"
+
+
+class TransferKetDialog(QDialog):
+    """v2.23.0 — dialog PINDAH KETERANGAN dari pop-up detail tab Anomali.
+
+    Alur (spec E):
+      1. Info barang/resto/JENIS(asal — TIDAK berubah)/SATUAN/SOURCE DATA.
+      2. Grup multi-baris → pilih SATU baris sumber (nilai per-baris
+         ditampilkan — baris grup menampilkan JUMLAH anggota).
+      3. Pilih KETERANGAN tujuan (nilai unik kanonik workbook).
+      4. Pilih hari yg dipindahkan (hanya hari bernilai > 0 — spec E.5;
+         nilai PENUH sel dipindah, BUKAN input ulang — spec E.6).
+      5. Preview: nilai sumber, nilai tujuan saat ini, hasil sesudah
+         (= tujuan lama + dipindah — spec C.2: JANGAN menimpa).
+      6. >1 baris tujuan cocok → daftar nomor baris + pilih eksplisit
+         (spec D.8); 0 kandidat → "baris tujuan baru akan dibuat".
+      7. OK → entry staging op='transfer' ke tab Update nilai (BELUM
+         ditulis ke Excel — ditulis saat "Proses semua" — spec E.9).
+
+    Validasi konflik J.7/J.8 (nilai berubah sejak staging) dijalankan
+    ULANG oleh writer saat penulisan — preview di sini hanya estimasi
+    berbasis dataset dimuat (bisa usang)."""
+
+    def __init__(self, ctx: AppContext, rec: "pd.Series",
+                 src_rows: list[int], src_path: str,
+                 parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._ctx = ctx
+        self._rec = rec
+        self._src_rows = [int(r) for r in src_rows]
+        self._src_path = str(src_path)
+        self.entry: dict | None = None  # diisi saat OK
+        self.setWindowTitle("Pindah Keterangan — transfer nilai antar kategori")
+        self.setModal(True)
+        self.setMinimumWidth(560)
+        self._build_ui()
+
+    # ----------------------------------------------------------------
+    # UI
+    # ----------------------------------------------------------------
+    def _build_ui(self) -> None:
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(14, 12, 14, 12)
+        lay.setSpacing(8)
+
+        intro = QLabel(
+            "Pindahkan NILAI hari dari KETERANGAN asal ke KETERANGAN "
+            "tujuan (identitas barang·resto·JENIS·satuan·source data "
+            "SAMA).\nBaris asal: nilai terpilih → 0. Baris tujuan: "
+            "nilai LAMA + dipindah (tidak ditimpa).\nJENIS / SATUAN / "
+            "SOURCE DATA / NAMA BARANG / RESTO TIDAK berubah.", self)
+        intro.setWordWrap(True)
+        intro.setStyleSheet("color:#475569;")
+        lay.addWidget(intro)
+
+        df = self._ctx.df
+        if df is None or df.empty or SRC_ROW_COL not in df.columns:
+            err = QLabel(
+                "Dataset tidak punya mapping baris Excel (__SRC_ROW) — "
+                "jalankan ulang pipeline (tab Pipeline → Mulai) supaya "
+                "transfer bisa mengenali baris sumber/tujuan.", self)
+            err.setWordWrap(True)
+            err.setStyleSheet("color:#dc2626;")
+            lay.addWidget(err)
+            btns = QWidget(self)
+            bl = QHBoxLayout(btns)
+            bl.setContentsMargins(0, 0, 0, 0)
+            close = QPushButton("Tutup", btns)
+            close.clicked.connect(self.reject)
+            bl.addWidget(close)
+            lay.addWidget(btns)
+            self._cannot_proceed = True
+            return
+        self._cannot_proceed = False
+
+        # --- Baris sumber (grup multi-anggota → WAJIB pilih satu) ---
+        self._src_combo: QComboBox | None = None
+        if len(self._src_rows) > 1:
+            src_lbl = QLabel(
+                f"Grup ini punya {len(self._src_rows)} baris sumber — "
+                f"pilih SATU baris ASAL (nilai per-baris tertera):", self)
+            src_lbl.setWordWrap(True)
+            lay.addWidget(src_lbl)
+            self._src_combo = QComboBox(self)
+            for r in self._src_rows:
+                row = _tr_df_row(df, r)
+                if row is None:
+                    self._src_combo.addItem(f"Baris Excel #{r}", r)
+                    continue
+                days = _tr_day_vals(row)
+                pos_days = [f"h{d}={_tr_fmt_num(v)}"
+                            for d, v in sorted(days.items(), key=lambda kv: int(kv[0]))
+                            if v > 0]
+                total = _tr_total(row)
+                tot_txt = (f" · TOTAL {_tr_fmt_num(total)}"
+                           if total is not None else "")
+                self._src_combo.addItem(
+                    f"Baris Excel #{r}{tot_txt} — {', '.join(pos_days[:8])}"
+                    + (" …" if len(pos_days) > 8 else ""), r)
+            self._src_combo.currentIndexChanged.connect(self._on_src_changed)
+            lay.addWidget(self._src_combo)
+        self._src_row = self._src_rows[0]
+
+        # --- Identitas baris sumber (read-only) ---
+        idn_box = QWidget(self)
+        idn = QFormLayout(idn_box)
+        idn.setContentsMargins(0, 0, 0, 0)
+        idn.setSpacing(3)
+        self._lbl_barang = QLabel("", idn_box)
+        self._lbl_resto = QLabel("", idn_box)
+        self._lbl_jenis = QLabel("", idn_box)  # + catatan TIDAK berubah
+        self._lbl_satuan = QLabel("", idn_box)
+        self._lbl_source = QLabel("", idn_box)
+        self._lbl_ket_asal = QLabel("", idn_box)
+        self._lbl_ket_asal.setStyleSheet("font-weight:700; color:#0f766e;")
+        for label, w in (("Barang", self._lbl_barang),
+                         ("Resto", self._lbl_resto),
+                         ("JENIS (tidak berubah)", self._lbl_jenis),
+                         ("Satuan", self._lbl_satuan),
+                         ("Source data", self._lbl_source),
+                         ("KETERANGAN asal", self._lbl_ket_asal)):
+            k = QLabel(f"{label}:", idn_box)
+            k.setStyleSheet("color:#64748b;")
+            w.setStyleSheet("font-weight:600;")
+            idn.addRow(k, w)
+        lay.addWidget(idn_box)
+
+        # --- KETERANGAN tujuan ---
+        tgt_lbl = QLabel("KETERANGAN tujuan (pilih kategori):", self)
+        lay.addWidget(tgt_lbl)
+        self._tgt_combo = QComboBox(self)
+        self._tgt_combo.currentIndexChanged.connect(self._on_tgt_changed)
+        lay.addWidget(self._tgt_combo)
+
+        # --- Info baris tujuan ---
+        self._tgt_info = QLabel("", self)
+        self._tgt_info.setWordWrap(True)
+        lay.addWidget(self._tgt_info)
+        self._tgt_row_combo: QComboBox | None = None
+
+        # --- Pilihan hari (hanya bernilai > 0) ---
+        self._days_title = QLabel("", self)
+        lay.addWidget(self._days_title)
+        self._days_host = QWidget(self)
+        self._days_grid = QGridLayout(self._days_host)
+        self._days_grid.setContentsMargins(0, 0, 0, 0)
+        self._days_grid.setSpacing(4)
+        lay.addWidget(self._days_host)
+        self._day_checks: dict[str, QCheckBox] = {}
+
+        # --- Preview hasil transfer ---
+        prev_title = QLabel("Preview hasil transfer (sebelum ditulis):",
+                            self)
+        prev_title.setStyleSheet("font-weight:700;")
+        lay.addWidget(prev_title)
+        self._preview = QTableWidget(0, 4, self)
+        self._preview.setHorizontalHeaderLabels(
+            ["Hari", "Sumber (→ 0)", "Tujuan sebelum", "Tujuan sesudah"])
+        ph = self._preview.horizontalHeader()
+        ph.setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        self._preview.setEditTriggers(
+            QTableWidget.EditTrigger.NoEditTriggers)
+        self._preview.verticalHeader().setVisible(False)
+        self._preview.setMaximumHeight(150)
+        lay.addWidget(self._preview)
+
+        # --- Tombol ---
+        btns = QWidget(self)
+        bl = QHBoxLayout(btns)
+        bl.setContentsMargins(0, 0, 0, 0)
+        self._btn_ok = QPushButton("➡ Tampung ke tab Update nilai", btns)
+        self._btn_ok.setStyleSheet(
+            "QPushButton { background:#0f766e; color:white; "
+            "font-weight:700; border:none; padding:8px 14px; "
+            "border-radius:5px; }"
+            "QPushButton:hover { background:#115e59; }"
+            "QPushButton:disabled { background:#cbd5e1; color:#94a3b8; }")
+        self._btn_ok.setToolTip(
+            "Tampung operasi transfer ke daftar staging (tab Update "
+            "nilai).\nBELUM ditulis ke file Excel — kumpulkan operasi "
+            "lain, lalu klik 'Proses semua ke file Excel'.\nSaat "
+            "diproses: nilai sumber → 0, nilai tujuan = lama + "
+            "dipindah, TOTAL dihitung ulang, ditulis & diverifikasi.")
+        self._btn_ok.clicked.connect(self._on_ok)
+        bl.addWidget(self._btn_ok)
+        cancel = QPushButton("Batal", btns)
+        cancel.clicked.connect(self.reject)
+        bl.addWidget(cancel)
+        lay.addWidget(btns)
+
+        self._refresh_static()
+        self._on_src_changed()
+
+    # ----------------------------------------------------------------
+    # Data & refresh
+    # ----------------------------------------------------------------
+    def _df_row(self, src_row: int):
+        return _tr_df_row(self._ctx.df, src_row)
+
+    def _refresh_static(self) -> None:
+        """Isi combo KETERANGAN tujuan (sekali — nilai asal dikecualikan)."""
+        df_row = self._df_row(self._src_row)
+        ket_asal = (str(df_row.get(_TR_KET_COL)).strip()
+                    if df_row is not None else "")
+        self._ket_asal = ket_asal
+        opts = _tr_ket_options(self._ctx.df, _tr_norm(ket_asal))
+        self._tgt_combo.clear()
+        self._tgt_combo.addItems(opts)
+        if opts:
+            self._tgt_combo.setCurrentIndex(0)
+        else:
+            self._tgt_info.setText(
+                "Tidak ada kategori lain ditemukan di kolom KETERANGAN "
+                "dataset ini.")
+
+    def _on_src_changed(self, *_a) -> None:
+        """Baris sumber berganti → identitas + hari + tujuan + preview."""
+        if self._cannot_proceed:
+            return
+        if self._src_combo is not None:
+            r = self._src_combo.currentData()
+            if isinstance(r, int):
+                self._src_row = r
+        df_row = self._df_row(self._src_row)
+        if df_row is None:
+            self._tgt_info.setText(
+                f"Baris Excel #{self._src_row} tak terpetakan di dataset — "
+                f"jalankan ulang pipeline.")
+            self._btn_ok.setEnabled(False)
+            return
+        idn = _tr_identity(df_row)
+        self._identity = idn
+        self._lbl_barang.setText(idn.get("NAMA BARANG", "") or "—")
+        self._lbl_resto.setText(idn.get("NAMA RESTO", "") or "—")
+        self._lbl_jenis.setText(idn.get("JENIS", "") or "—")
+        self._lbl_satuan.setText(idn.get("SATUAN", "") or "—")
+        self._lbl_source.setText(idn.get("SOURCE DATA", "") or "—")
+        ket = str(df_row.get(_TR_KET_COL) or "").strip()
+        self._ket_asal = ket
+        self._lbl_ket_asal.setText(ket or "—")
+        # Hari bernilai > 0 (spec E.5 — hanya hari bersumber nilai).
+        days = _tr_day_vals(df_row)
+        self._src_days = {d: v for d, v in days.items() if v > 0}
+        # Bersihkan grid lama.
+        while self._days_grid.count():
+            item = self._days_grid.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.deleteLater()
+        self._day_checks = {}
+        pos_days = sorted(self._src_days, key=int)
+        if pos_days:
+            self._days_title.setText(
+                "Pilih hari yg dipindahkan (nilai PENUH sel — bukan "
+                "sebagian):")
+            for i, d in enumerate(pos_days):
+                v = self._src_days[d]
+                cb = QCheckBox(f"h{d} = {_tr_fmt_num(v)}", self._days_host)
+                cb.setToolTip(f"Hari {d}: nilai sumber {_tr_fmt_num(v)} "
+                              f"(penuh) dipindah ke tujuan.")
+                cb.stateChanged.connect(self._refresh_preview)
+                self._days_grid.addWidget(cb, i // 6, i % 6)
+                self._day_checks[d] = cb
+        else:
+            self._days_title.setText(
+                "Baris sumber ini tidak punya nilai > 0 pada hari mana pun "
+                "— tidak ada yang bisa dipindahkan.")
+        self._on_tgt_changed()
+
+    def _on_tgt_changed(self, *_a) -> None:
+        """KETERANGAN tujuan berganti → cari baris tujuan + preview."""
+        if self._cannot_proceed:
+            return
+        ket_t = self._tgt_combo.currentText().strip()
+        self._ket_tujuan = ket_t
+        # Buang combo baris tujuan lama (dibuat ulang bila ambigu).
+        if self._tgt_row_combo is not None:
+            self._tgt_row_combo.hide()
+            self._tgt_row_combo.deleteLater()
+            self._tgt_row_combo = None
+        self._tgt_row = None
+        self._target_days: dict[str, float] = {}
+        if not ket_t:
+            self._btn_ok.setEnabled(False)
+            return
+        cands = _tr_candidates(self._ctx.df, self._identity,
+                               _tr_norm(ket_t))
+        if len(cands) == 0:
+            self._tgt_info.setText(
+                "Baris tujuan BELUM ADA → sistem akan MEMBUAT BARIS TUJUAN "
+                "BARU (identitas sama, KETERANGAN tujuan, hanya hari "
+                "terpilih terisi — hari lain 0) di akhir sheet.")
+        elif len(cands) == 1:
+            self._tgt_row = cands[0]
+            row = self._df_row(self._tgt_row)
+            self._target_days = (_tr_day_vals(row)
+                                 if row is not None else {})
+            tot = (_tr_total(row) if row is not None else None)
+            tot_txt = f" · TOTAL {_tr_fmt_num(tot)}" if tot is not None else ""
+            self._tgt_info.setText(
+                f"Baris tujuan ditemukan: Excel #{self._tgt_row}{tot_txt} "
+                f"(nilai yg sudah ada akan DITAMBAH nilai dipindah — "
+                f"tidak ditimpa).")
+        else:
+            # Spec D.8 — >1 kandidat: pilih eksplisit (bukan acak /
+            # gabung diam-diam). Nilai tujuan ditampilkan per baris.
+            self._tgt_info.setText(
+                f"⚠ Ditemukan {len(cands)} baris cocok identitas "
+                f"ber-KETERANGAN '{ket_t}' — WAJIB pilih satu:")
+            self._tgt_row_combo = QComboBox(self)
+            for r in cands:
+                row = self._df_row(r)
+                if row is None:
+                    self._tgt_row_combo.addItem(f"Baris Excel #{r}", r)
+                    continue
+                days = _tr_day_vals(row)
+                tot = _tr_total(row)
+                tot_txt = (f" · TOTAL {_tr_fmt_num(tot)}"
+                           if tot is not None else "")
+                self._tgt_row_combo.addItem(f"Baris Excel #{r}{tot_txt}", r)
+            self._tgt_row_combo.currentIndexChanged.connect(
+                self._on_tgt_row_changed)
+            # Sisipkan combo setelah label info.
+            self.layout().insertWidget(self.layout().indexOf(
+                self._tgt_info) + 1, self._tgt_row_combo)
+            self._on_tgt_row_changed()
+        self._refresh_preview()
+
+    def _on_tgt_row_changed(self, *_a) -> None:
+        if self._tgt_row_combo is None:
+            return
+        r = self._tgt_row_combo.currentData()
+        if isinstance(r, int):
+            self._tgt_row = r
+            row = self._df_row(r)
+            self._target_days = _tr_day_vals(row) if row is not None else {}
+        self._refresh_preview()
+
+    def _selected_days(self) -> dict:
+        return {d: self._src_days[d] for d, cb in
+                self._day_checks.items() if cb.isChecked()}
+
+    def _refresh_preview(self, *_a) -> None:
+        """Tabel preview: hari | sumber | tujuan sebelum | tujuan sesudah."""
+        sel = self._selected_days()
+        self._preview.setRowCount(0)
+        for d in sorted(sel, key=int):
+            i = self._preview.rowCount()
+            self._preview.insertRow(i)
+            src = sel[d]
+            tgt_old = self._target_days.get(d, 0.0)
+            self._preview.setItem(i, 0, QTableWidgetItem(f"h{d}"))
+            self._preview.setItem(
+                i, 1, QTableWidgetItem(f"{_tr_fmt_num(src)} → 0"))
+            self._preview.setItem(
+                i, 2, QTableWidgetItem(_tr_fmt_num(tgt_old)))
+            after = QTableWidgetItem(_tr_fmt_num(tgt_old + src))
+            after.setForeground(QColor("#0f766e"))
+            self._preview.setItem(i, 3, after)
+        ok = bool(sel) and bool(self._ket_tujuan)
+        self._btn_ok.setEnabled(ok)
+
+    # ----------------------------------------------------------------
+    # OK → entry staging (BELUM tulis Excel — spec E.9)
+    # ----------------------------------------------------------------
+    def _on_ok(self) -> None:
+        sel = self._selected_days()
+        if not sel:
+            QMessageBox.information(
+                self, "Belum pilih hari",
+                "Centang minimal satu hari untuk dipindahkan.")
+            return
+        ket_asal = getattr(self, "_ket_asal", "") or ""
+        ket_tujuan = getattr(self, "_ket_tujuan", "") or ""
+        if _tr_norm(ket_asal) == _tr_norm(ket_tujuan):
+            QMessageBox.warning(
+                self, "Kategori sama",
+                "KETERANGAN asal dan tujuan tidak boleh sama (J.1).")
+            return
+        src_row = self._src_row
+        tgt_row = getattr(self, "_tgt_row", None)
+        tgt_days = {d: self._target_days.get(d, 0.0) for d in sel}
+        idn = getattr(self, "_identity", {})
+        entry = {
+            "op": "transfer",
+            "source": self._src_path,
+            "src_rows": [int(src_row)],
+            "ket_asal": ket_asal,
+            "ket_tujuan": ket_tujuan,
+            "days": {d: float(v) for d, v in sel.items()},
+            # Preferensi baris tujuan (writer re-validasi — J.8/D.8:
+            # bila data berubah, entry gagal jujur dgn pesan konflik).
+            "target_row": (int(tgt_row) if isinstance(tgt_row, int)
+                           else None),
+            "target_vals": {d: float(v) for d, v in tgt_days.items()},
+            "label": " · ".join(p for p in (
+                ket_asal, idn.get("NAMA BARANG", ""),
+                idn.get("NAMA RESTO", "")) if p),
+            "jenis": idn.get("JENIS", ""),
+            "barang": idn.get("NAMA BARANG", ""),
+            "resto": idn.get("NAMA RESTO", ""),
+            "keterangan": ket_asal,
+        }
+        # Konfirmasi ringkas (spec E.8 — opsi pembatalan SEBELUM staging).
+        rows_txt = "\n".join(
+            f"  h{d}: sumber {_tr_fmt_num(v)} → 0 · tujuan "
+            f"{_tr_fmt_num(tgt_days.get(d, 0.0))} → "
+            f"{_tr_fmt_num(tgt_days.get(d, 0.0) + v)}"
+            for d, v in sorted(sel.items(), key=lambda kv: int(kv[0])))
+        tgt_txt = (f"baris Excel #{tgt_row}" if isinstance(tgt_row, int)
+                   else "BARIS TUJUAN BARU (dibuat saat diproses)")
+        confirm = QMessageBox(self)
+        confirm.setIcon(QMessageBox.Icon.Question)
+        confirm.setWindowTitle("Tampung transfer ke Update nilai")
+        confirm.setText(
+            f"Tampung operasi PINDAH KETERANGAN ke daftar staging?\n\n"
+            f"  Barang : {idn.get('NAMA BARANG', '')}\n"
+            f"  Resto  : {idn.get('NAMA RESTO', '')}\n"
+            f"  JENIS  : {idn.get('JENIS', '')} (TIDAK berubah)\n"
+            f"  Dari   : {ket_asal}\n"
+            f"  Ke     : {ket_tujuan}\n"
+            f"  Tujuan : {tgt_txt}\n\n"
+            f"{rows_txt}\n\n"
+            f"Transfer BELUM ditulis ke file Excel — ditampung di tab "
+            f"Update nilai.\nKlik 'Proses semua' di sana utk menulis "
+            f"sekaligus (validasi ulang + verifikasi).")
+        confirm.setStandardButtons(
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
+        confirm.setDefaultButton(QMessageBox.StandardButton.Yes)
+        if confirm.exec() != QMessageBox.StandardButton.Yes:
+            return
+        confirm.deleteLater()
+        self.entry = entry
+        self.accept()
 
 
 class AnomaliView(FollowupTableMixin, QWidget):

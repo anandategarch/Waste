@@ -78,8 +78,8 @@ from .workers import BatchUpdateWorker
 # TERBEDAKAN — dulu semuanya tampil sebagai baris ber-label sama
 # (audit v2.21.1; entri lama tanpa kunci 'keterangan' → kolom kosong).
 _COLS = (
-    "#", "File sumber", "Keterangan", "Item", "Resto", "Baris Excel",
-    "Hari (lama → baru)", "Status", "Ditambahkan",
+    "#", "Jenis", "File sumber", "Item", "Resto", "Keterangan",
+    "Baris Excel", "Detail nilai", "Status", "Ditambahkan",
 )
 
 # v2.22.0 — checklist tahapan (urutan = BATCH_PHASES minus fase terminal).
@@ -95,11 +95,23 @@ _STAGES: tuple[tuple[str, str], ...] = (
     ("verifying", "Verifikasi hasil"),
 )
 
+# v2.23.0 — dua tahapan TAMBAHAN khusus batch yg mengandung PINDAH
+# KETERANGAN (mencari baris sumber & baris tujuan transfer — fase
+# RESOLVING_SOURCE_ROWS / RESOLVING_TARGET_ROWS di engine). Checklist
+# dibangun DINAMIS: batch nilai murni = 8 tahap (kontrak lama), batch
+# ber-transfer = 10 tahap.
+_STAGES_TRANSFER: tuple[tuple[str, str], ...] = (
+    ("resolve_src", "Mencari baris sumber"),
+    ("resolve_tgt", "Mencari baris tujuan"),
+)
+
 # Pemetaan fase payload → key checklist stage.
 _PHASE_TO_STAGE = {
     "VALIDATING": "validating",
     "READING_SOURCE": "reading",
     "RESOLVING_SHEET": "resolving",
+    "RESOLVING_SOURCE_ROWS": "resolve_src",
+    "RESOLVING_TARGET_ROWS": "resolve_tgt",
     "APPLYING_EDITS": "applying",
     "RECALCULATING_TOTAL": "recalc",
     "BUILDING_TEMP": "building",
@@ -109,6 +121,12 @@ _PHASE_TO_STAGE = {
 
 # Urutan stage (utk penandaan 'completed' saat fase berikutnya mulai).
 _STAGE_ORDER = [k for k, _lbl in _STAGES]
+
+# v2.23.0 — urutan lengkap dgn tahap transfer (disisip setelah resolving).
+_STAGE_ORDER_FULL = (
+    _STAGE_ORDER[:3]
+    + [k for k, _lbl in _STAGES_TRANSFER]
+    + _STAGE_ORDER[3:])
 
 # Render status stage: (ikon, warna).
 _STAGE_STYLE = {
@@ -121,7 +139,7 @@ _STAGE_STYLE = {
 
 
 def _fmt_day_edits(day_edits: dict, day_orig: dict) -> str:
-    """Format kolom 'Hari (lama → baru)': '5: 100 → 55; 13: 0 → 200'."""
+    """Format kolom 'Detail nilai' entry UPDATE: '5: 100 → 55; 13: 0 → 200'."""
     if not day_edits:
         return ""
     parts = []
@@ -130,6 +148,31 @@ def _fmt_day_edits(day_edits: dict, day_orig: dict) -> str:
         old = day_orig.get(day, 0.0)
         parts.append(f"{day}: {_fmt_num(old)} → {_fmt_num(new)}")
     return "; ".join(parts)
+
+
+def _fmt_transfer_details(entry: dict) -> str:
+    """v2.23.0 — kolom 'Detail nilai' entry PINDAH KETERANGAN.
+
+    Bentuk: '7: sumber 255 → 0 · tujuan 40 → 295' per hari terpilih
+    (nilai sumber PENUH dipindah; tujuan = lama + dipindah — spec C)."""
+    days = entry.get("days") or {}
+    tgt_vals = entry.get("target_vals") or {}
+    if not days:
+        return ""
+    parts = []
+    for day in sorted(days, key=lambda d: int(d) if str(d).isdigit() else 0):
+        src = days[day]
+        tgt_old = tgt_vals.get(day, 0.0)
+        parts.append(
+            f"h{day}: sumber {_fmt_num(src)} → 0 · "
+            f"tujuan {_fmt_num(tgt_old)} → {_fmt_num(float(tgt_old) + float(src))}")
+    return "; ".join(parts)
+
+
+def _entry_op(entry: dict) -> str:
+    """Jenis operasi entry staging: 'transfer' (Pindah Keterangan) vs
+    'update' (koreksi nilai hari — default kontrak lama)."""
+    return str(entry.get("op") or "update").lower()
 
 
 def _fmt_num(v) -> str:
@@ -235,7 +278,9 @@ class UpdateView(QWidget):
         rl.addWidget(self._btn_process)
         cl.addWidget(ctrl)
 
-        # Tabel staging.
+        # Tabel staging (v2.23.0: 10 kolom — kolom 'Jenis' membedakan
+        # operasi Update nilai vs Pindah Keterangan; 'Detail nilai'
+        # menampilkan lama→baru nilai ATAU rincian transfer per hari).
         self._table = QTableWidget(0, len(_COLS), card)
         self._table.setHorizontalHeaderLabels(list(_COLS))
         self._table.setAlternatingRowColors(True)
@@ -249,14 +294,15 @@ class UpdateView(QWidget):
         hdr = self._table.horizontalHeader()
         hdr.setStretchLastSection(False)
         hdr.setSectionResizeMode(0, hdr.ResizeMode.ResizeToContents)  # #
-        hdr.setSectionResizeMode(1, hdr.ResizeMode.Stretch)           # File
-        hdr.setSectionResizeMode(2, hdr.ResizeMode.ResizeToContents)  # Keterangan
+        hdr.setSectionResizeMode(1, hdr.ResizeMode.ResizeToContents)  # Jenis
+        hdr.setSectionResizeMode(2, hdr.ResizeMode.Stretch)           # File
         hdr.setSectionResizeMode(3, hdr.ResizeMode.ResizeToContents)  # Item
         hdr.setSectionResizeMode(4, hdr.ResizeMode.ResizeToContents)  # Resto
-        hdr.setSectionResizeMode(5, hdr.ResizeMode.ResizeToContents)  # Baris
-        hdr.setSectionResizeMode(6, hdr.ResizeMode.Stretch)           # Hari
-        hdr.setSectionResizeMode(7, hdr.ResizeMode.ResizeToContents)  # Status
-        hdr.setSectionResizeMode(8, hdr.ResizeMode.ResizeToContents)  # Ditambahkan
+        hdr.setSectionResizeMode(5, hdr.ResizeMode.ResizeToContents)  # Keterangan
+        hdr.setSectionResizeMode(6, hdr.ResizeMode.ResizeToContents)  # Baris
+        hdr.setSectionResizeMode(7, hdr.ResizeMode.Stretch)           # Detail
+        hdr.setSectionResizeMode(8, hdr.ResizeMode.ResizeToContents)  # Status
+        hdr.setSectionResizeMode(9, hdr.ResizeMode.ResizeToContents)  # Ditambahkan
         cl.addWidget(self._table, 1)
 
         lay.addWidget(card)
@@ -311,25 +357,13 @@ class UpdateView(QWidget):
         self._lbl_counts.setObjectName("hint")
         pl.addWidget(self._lbl_counts)
 
-        # Checklist tahapan (2 kolom × 4 baris).
+        # Checklist tahapan (dinamis v2.23.0: 2 kolom × N baris — batch
+        # nilai murni = 8 tahap; batch ber-Pindah Keterangan = 10 tahap
+        # dgn 'Mencari baris sumber/tujuan' disisip setelah resolve).
         self._stage_labels: dict[str, QLabel] = {}
-        grid = QWidget(pcard)
-        gl = QHBoxLayout(grid)
-        gl.setContentsMargins(0, 0, 0, 0)
-        gl.setSpacing(18)
-        for col_i in range(2):
-            colw = QWidget(grid)
-            col = QVBoxLayout(colw)
-            col.setContentsMargins(0, 0, 0, 0)
-            col.setSpacing(2)
-            for key, label in _STAGES[col_i * 4:(col_i + 1) * 4]:
-                sl = QLabel(f"•  {label}")
-                sl.setToolTip(f"Tahap: {label}")
-                self._stage_labels[key] = sl
-                col.addWidget(sl)
-            col.addStretch(1)
-            gl.addWidget(colw, 1)
-        pl.addWidget(grid)
+        self._stage_grid_host = QWidget(pcard)
+        pl.addWidget(self._stage_grid_host)
+        self._rebuild_stage_grid(False)
 
         # Live log tahapan (max 400 baris — anti memori).
         self._log = QPlainTextEdit(pcard)
@@ -365,34 +399,56 @@ class UpdateView(QWidget):
     def refresh(self) -> None:
         """Re-render tabel dari ctx.pending_updates + update info/badge."""
         entries = self._ctx.pending_updates
+        # v2.23.0 — checklist tahap mengikuti campuran operasi staging
+        # (ada entry transfer → 10 tahap; murni nilai → 8 tahap).
+        self._rebuild_stage_grid(any(_entry_op(e) == "transfer"
+                                     for e in entries))
         self._table.setRowCount(0)
         for i, e in enumerate(entries):
             self._table.insertRow(i)
+            is_tr = _entry_op(e) == "transfer"
             self._set_cell(i, 0, str(i + 1))
-            self._set_cell(i, 1, Path(e.get("source", "")).name)
-            self._set_cell(i, 2, str(e.get("keterangan", "") or ""))
+            self._set_cell(i, 1, "⇄ Pindah Keterangan" if is_tr
+                           else "↧ Update nilai")
+            self._set_cell(i, 2, Path(e.get("source", "")).name)
             self._set_cell(
                 i, 3,
                 f"{e.get('jenis', '')} · {e.get('barang', '')}".strip(" ·"))
             self._set_cell(i, 4, str(e.get("resto", "") or ""))
-            rows = e.get("src_rows") or []
-            self._set_cell(
-                i, 5,
-                ", ".join(f"#{r}" for r in rows) if rows else "—")
-            self._set_cell(
-                i, 6,
-                _fmt_day_edits(e.get("day_edits") or {}, e.get("day_orig") or {}))
+            if is_tr:
+                ket_txt = (f"{e.get('ket_asal', '')} → "
+                           f"{e.get('ket_tujuan', '')}")
+                self._set_cell(i, 5, ket_txt)
+                src_row = (e.get("src_rows") or [None])[0]
+                tgt = e.get("target_row")
+                tgt_txt = ("— (BARIS BARU akan dibuat)" if tgt is None
+                           else f"#{tgt}")
+                self._set_cell(i, 6,
+                               f"#{src_row} → {tgt_txt}" if src_row else "—")
+                self._set_cell(i, 7, _fmt_transfer_details(e))
+            else:
+                self._set_cell(i, 5, str(e.get("keterangan", "") or ""))
+                rows = e.get("src_rows") or []
+                self._set_cell(
+                    i, 6,
+                    ", ".join(f"#{r}" for r in rows) if rows else "—")
+                self._set_cell(
+                    i, 7,
+                    _fmt_day_edits(e.get("day_edits") or {},
+                                   e.get("day_orig") or {}))
             status = e.get("status", "pending")
             status_txt, color = _status_render(status, e.get("error"))
-            self._set_cell(i, 7, status_txt, color)
-            self._set_cell(i, 8, str(e.get("added_at", "")))
+            self._set_cell(i, 8, status_txt, color)
+            self._set_cell(i, 9, str(e.get("added_at", "")))
         # Info label: jumlah pending/done/failed.
         n_total = len(entries)
         n_done = sum(1 for e in entries if e.get("status") == "done")
         n_fail = sum(1 for e in entries if e.get("status") == "failed")
         n_pending = n_total - n_done - n_fail
+        n_tr = sum(1 for e in entries if _entry_op(e) == "transfer")
         self._lbl_info.setText(
-            f"Total {n_total} koreksi — pending {n_pending} · "
+            f"Total {n_total} operasi (update {n_total - n_tr} · transfer "
+            f"{n_tr}) — pending {n_pending} · "
             f"✓ tersimpan {n_done} · ✗ gagal {n_fail}")
         # Enabled-state tombol (semua beku saat worker jalan — anti
         # mutasi staging di tengah batch).
@@ -403,6 +459,47 @@ class UpdateView(QWidget):
         self._btn_clear_done.setEnabled(n_done > 0 and not busy)
         self._btn_clear_all.setEnabled(has_rows and not busy)
         self._btn_process.setEnabled(has_pending and not busy)
+
+    def _rebuild_stage_grid(self, with_transfer: bool) -> None:
+        """v2.23.0 — bangun ulang checklist tahapan (8 vs 10 tahap).
+
+        Dipanggil saat refresh (campuran staging berubah) dan saat proses
+        dimulai (batch yg dijalankan menentukan tahapan nyata). Label lama
+        dibuang (deleteLater) supaya state 'pending/running' tak bocor
+        antar-batch."""
+        host = self._stage_grid_host
+        old = host.layout()
+        if old is not None:
+            while old.count():
+                item = old.takeAt(0)
+                w = item.widget()
+                if w is not None:
+                    w.deleteLater()
+            gl = old  # reuse layout (QLayout tak boleh dobel di 1 widget)
+        else:
+            gl = QHBoxLayout(host)
+        self._stage_labels = {}
+        stages = _STAGES if not with_transfer else (
+            _STAGES[:3] + _STAGES_TRANSFER + _STAGES[3:])
+        # Urutan stage AKTIF (utk penandaan 'completed' monotonik di
+        # _on_stage — fase transfer disisip setelah 'resolving').
+        self._stage_order_current = [k for k, _lbl in stages]
+        gl.setContentsMargins(0, 0, 0, 0)
+        gl.setSpacing(18)
+        n_cols = 2
+        per_col = (len(stages) + n_cols - 1) // n_cols
+        for col_i in range(n_cols):
+            colw = QWidget(host)
+            col = QVBoxLayout(colw)
+            col.setContentsMargins(0, 0, 0, 0)
+            col.setSpacing(2)
+            for key, label in stages[col_i * per_col:(col_i + 1) * per_col]:
+                sl = QLabel(f"•  {label}")
+                sl.setToolTip(f"Tahap: {label}")
+                self._stage_labels[key] = sl
+                col.addWidget(sl)
+            col.addStretch(1)
+            gl.addWidget(colw, 1)
 
     def on_shown(self) -> None:
         """Dipanggil MainWindow saat tab dibuka — refresh staging (mungkin
@@ -444,12 +541,22 @@ class UpdateView(QWidget):
                 "Pilih baris di tabel dulu, lalu klik 'Hapus terpilih'.")
             return
         e = self._ctx.pending_updates[idx]
+        if _entry_op(e) == "transfer":
+            body = (
+                f"Hapus operasi Pindah Keterangan ini dari daftar?\n"
+                f"  Item: {e.get('barang', '')} · {e.get('resto', '')}\n"
+                f"  Dari: {e.get('ket_asal', '')} → "
+                f"Ke: {e.get('ket_tujuan', '')}\n"
+                f"  {_fmt_transfer_details(e)}\n\n"
+                f"(Belum ditulis ke file Excel — aman dibatalkan.)")
+        else:
+            body = (
+                f"Hapus koreksi ini dari daftar?\n"
+                f"  Item: {e.get('barang', '')} · {e.get('resto', '')}\n"
+                f"  Hari: {_fmt_day_edits(e.get('day_edits') or {}, e.get('day_orig') or {})}\n\n"
+                f"(Belum ditulis ke file Excel — aman dibatalkan.)")
         confirm = QMessageBox.question(
-            self, "Hapus baris staging",
-            f"Hapus koreksi ini dari daftar?\n"
-            f"  Item: {e.get('barang', '')} · {e.get('resto', '')}\n"
-            f"  Hari: {_fmt_day_edits(e.get('day_edits') or {}, e.get('day_orig') or {})}\n\n"
-            f"(Belum ditulis ke file Excel — aman dibatalkan.)")
+            self, "Hapus baris staging", body)
         if confirm == QMessageBox.StandardButton.Yes:
             self._ctx.remove_update(idx)
 
@@ -504,17 +611,30 @@ class UpdateView(QWidget):
             f"agregat ambigu —\n  buka pop-up detail & pilih satu baris "
             f"sumber, lalu tampung ulang).\n"
             if n_multi else "")
+        # v2.23.0 — rincian campuran operasi + info transfer.
+        proc_entries = [e for e in entries if e.get("status") != "done"]
+        n_tr = sum(1 for e in proc_entries if _entry_op(e) == "transfer")
+        n_upd = len(proc_entries) - n_tr
+        n_new_row = sum(
+            1 for e in proc_entries
+            if _entry_op(e) == "transfer" and e.get("target_row") is None)
+        tr_txt = (
+            f"\n  Transfer Keterangan: {n_tr} "
+            f"({n_new_row} akan MEMBUAT BARIS TUJUAN BARU di akhir sheet)\n"
+            if n_tr else "")
         confirm = QMessageBox(self)
         confirm.setIcon(QMessageBox.Icon.Question)
         confirm.setWindowTitle("Konfirmasi Proses Batch")
         confirm.setText(
-            f"Akan menulis {n_to_process} koreksi ke file Excel sumber:\n\n"
+            f"Akan menulis {n_to_process} operasi ke file Excel sumber:\n\n"
             f"  File: {', '.join(files)}\n"
             f"  Total entry: {len(entries)} (pending {n_pending} + "
-            f"retry failed {n_fail})\n{multi_txt}\n"
-            f"Satu transaksi per file: validasi semua → tulis 1× → ganti "
+            f"retry failed {n_fail})\n"
+            f"  Update nilai: {n_upd}{tr_txt}{multi_txt}\n"
+            f"\nSatu transaksi per file: validasi semua → tulis 1× → ganti "
             f"atomik 1× →\nverifikasi penuh. TOTAL per baris dihitung "
-            f"ulang = sum hari 1-31.\nLangsung timpa file asli — tanpa "
+            f"ulang = sum hari 1-31.\nTransfer: nilai sumber jadi 0, nilai "
+            f"tujuan = lama + dipindah.\nLangsung timpa file asli — tanpa "
             f"backup.\n\n"
             f"PENTING: tutup file Excel sumber dulu bila terbuka (anti "
             f"WinError 5). Lanjutkan?")
@@ -576,6 +696,13 @@ class UpdateView(QWidget):
         self._lbl_phase.setStyleSheet("font-weight:700; color:#0f766e;")
         self._lbl_file.setText("File: —")
         self._lbl_counts.setText("Koreksi 0/0 · Baris sumber 0/0 · Sel 0/0")
+        # v2.23.0 — checklist mengikuti campuran batch yg AKAN dijalankan
+        # (entry transfer ada → 10 tahap; nilai murni → 8 tahap) lalu
+        # seluruh tahap di-reset ke pending.
+        proc = [e for e in self._ctx.pending_updates
+                if e.get("status") != "done"]
+        self._rebuild_stage_grid(any(_entry_op(e) == "transfer"
+                                     for e in proc))
         for key, sl in self._stage_labels.items():
             self._set_stage(key, "pending")
         self._lbl_result.hide()
@@ -586,7 +713,10 @@ class UpdateView(QWidget):
         sl = self._stage_labels.get(key)
         if sl is None:
             return
-        label = dict(_STAGES)[key]
+        # v2.23.0 — label tahap bisa dari _STAGES MAUPUN _STAGES_TRANSFER
+        # (checklist dinamis 8/10 tahap).
+        label = dict(_STAGES).get(key) or dict(_STAGES_TRANSFER).get(key) \
+            or key
         icon, color = _STAGE_STYLE.get(state, _STAGE_STYLE["pending"])
         text = f"{icon}  {label}"
         if state == "running":
@@ -638,15 +768,19 @@ class UpdateView(QWidget):
                 f"Sel {payload.get('processed_cells', 0)}/"
                 f"{payload.get('total_cells', 0)}")
             # Checklist: fase P menandai stage P running + semua stage
-            # SEBELUM P completed (monotonik, tak mundur).
+            # SEBELUM P completed (monotonik, tak mundur) — urutan
+            # mengikuti checklist AKTIF (8 tahap nilai murni / 10 tahap
+            # ber-transfer — v2.23.0).
             stage_key = _PHASE_TO_STAGE.get(phase)
             if stage_key is not None:
-                pos = _STAGE_ORDER.index(stage_key)
-                for k in _STAGE_ORDER[:pos]:
-                    self._set_stage(k, "completed")
-                self._set_stage(stage_key, "running")
+                order = getattr(self, "_stage_order_current", _STAGE_ORDER)
+                if stage_key in order:
+                    pos = order.index(stage_key)
+                    for k in order[:pos]:
+                        self._set_stage(k, "completed")
+                    self._set_stage(stage_key, "running")
             elif phase == "COMPLETED":
-                for k in _STAGE_ORDER:
+                for k in self._stage_labels:
                     self._set_stage(k, "completed")
             elif phase == "FAILED":
                 cur = self._current_running_stage()
@@ -739,6 +873,10 @@ class UpdateView(QWidget):
             cells = s.get("cells_written", 0)
             totals = s.get("totals_updated", 0)
             file_results = s.get("file_results") or []
+            # v2.23.0 — agregat transfer (spec M: bukti pengujian jujur).
+            tr_ok = s.get("transfers_ok", 0)
+            tr_failed = s.get("transfers_failed", 0)
+            rows_created = s.get("rows_created", 0)
             lines = []
             if status == "cancelled":
                 lines.append(
@@ -748,14 +886,23 @@ class UpdateView(QWidget):
             elif status == "completed":
                 lines.append(
                     f"✓ SELESAI dalam {dur:.1f}s — {files_ok} file sumber "
-                    f"diproses: {entries_ok} koreksi, {rows} baris, "
+                    f"diproses: {entries_ok} operasi, {rows} baris, "
                     f"{cells} sel, {totals} TOTAL (semua TERVERIFIKASI "
                     f"baca-ulang).")
+                if tr_ok or rows_created:
+                    lines.append(
+                        f"  Pindah Keterangan: {tr_ok} transfer tersimpan "
+                        f"({rows_created} baris tujuan baru dibuat).")
             else:
                 lines.append(
                     f"⚠ SELESAI dalam {dur:.1f}s — {entries_ok} koreksi "
                     f"tersimpan, {entries_failed} GAGAL "
                     f"({files_failed} file bermasalah).")
+                if tr_failed:
+                    lines.append(
+                        f"  Transfer gagal: {tr_failed} (lihat kolom Status "
+                        f"— umumnya nilai berubah sejak staging / baris "
+                        f"tujuan ambigu).")
             for fr in file_results:
                 mark = "✓" if fr.get("ok") else "✗"
                 if fr.get("ok"):
@@ -763,7 +910,13 @@ class UpdateView(QWidget):
                         f"  {mark} {fr.get('file', '')}: {fr.get('entries', 0)} "
                         f"koreksi · {fr.get('rows', 0)} baris · "
                         f"{fr.get('cells', 0)} sel · {fr.get('totals', 0)} "
-                        f"TOTAL")
+                        f"TOTAL"
+                        + (f" · transfer {fr.get('transfers_ok', 0)}"
+                           f"/"f"{fr.get('transfers_failed', 0)}"
+                           f" · {fr.get('rows_created', 0)} baris baru"
+                           if (fr.get("transfers_ok", 0)
+                               or fr.get("transfers_failed", 0)
+                               or fr.get("rows_created", 0)) else ""))
                 else:
                     err = str(fr.get("error", "")).split("\n")[0][:120]
                     lines.append(f"  {mark} {fr.get('file', '')}: GAGAL — {err}")

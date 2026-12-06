@@ -176,7 +176,7 @@ class TestBatchWriting:
         import waste_anomaly.source_writer as sw
         p = _make_workbook(tmp_path, n_rows=8)
         counts = {"zip": 0, "replace": 0}
-        real_zip = sw._write_zip_replaced_sheet
+        real_zip = sw._write_zip_replaced_parts
         real_replace = os.replace
 
         def zip_spy(*a, **kw):
@@ -187,7 +187,7 @@ class TestBatchWriting:
             counts["replace"] += 1
             return real_replace(a, b)
 
-        monkeypatch.setattr(sw, "_write_zip_replaced_sheet", zip_spy)
+        monkeypatch.setattr(sw, "_write_zip_replaced_parts", zip_spy)
         monkeypatch.setattr(sw.os, "replace", replace_spy)
         entries = [
             _entry(p, 2, {"5": 55.0}, {"5": 11.0}),
@@ -213,9 +213,9 @@ class TestBatchWriting:
         import waste_anomaly.source_writer as sw
         p = _make_workbook(tmp_path, n_rows=14)
         counts = {"zip": 0}
-        real_zip = sw._write_zip_replaced_sheet
+        real_zip = sw._write_zip_replaced_parts
         monkeypatch.setattr(
-            sw, "_write_zip_replaced_sheet",
+            sw, "_write_zip_replaced_parts",
             lambda *a, **kw: (counts.__setitem__("zip", counts["zip"] + 1),
                               real_zip(*a, **kw))[1])
         entries = [_entry(p, r, {str(d): float(d * 10)},
@@ -238,9 +238,9 @@ class TestBatchWriting:
         p1 = _make_workbook(tmp_path, name="REKAP A.xlsx", n_rows=4)
         p2 = _make_workbook(tmp_path, name="REKAP B.xlsx", n_rows=4)
         counts = {"zip": 0}
-        real_zip = sw._write_zip_replaced_sheet
+        real_zip = sw._write_zip_replaced_parts
         monkeypatch.setattr(
-            sw, "_write_zip_replaced_sheet",
+            sw, "_write_zip_replaced_parts",
             lambda *a, **kw: (counts.__setitem__("zip", counts["zip"] + 1),
                               real_zip(*a, **kw))[1])
         entries = [
@@ -592,7 +592,7 @@ class TestAtomicity:
         assert p.read_bytes() == before
 
     def test_gagal_tulis_tmp_file_utuh(self, tmp_path, monkeypatch):
-        """_write_zip_replaced_sheet gagal (disk penuh) → file asli utuh,
+        """_write_zip_replaced_parts gagal (disk penuh) → file asli utuh,
         tmp dibersihkan (tidak ada file tercecer)."""
         import waste_anomaly.source_writer as sw
         p = _make_workbook(tmp_path, n_rows=3)
@@ -601,7 +601,7 @@ class TestAtomicity:
         def boom(*a, **kw):
             raise sw.SourceWriteError("Gagal menulis ZIP baru (disk penuh)")
 
-        monkeypatch.setattr(sw, "_write_zip_replaced_sheet", boom)
+        monkeypatch.setattr(sw, "_write_zip_replaced_parts", boom)
         with pytest.raises(sw.SourceWriteError, match="disk penuh"):
             sw.write_day_edits_batch(p, [{"src_row": 2, "day_edits":
                                           {"5": 5.0}}])
@@ -712,9 +712,9 @@ class TestAtomicity:
         p = _make_workbook(tmp_path, n_rows=3)
         before = p.read_bytes()
         calls = {"zip": 0, "replace": 0}
-        real_zip = sw._write_zip_replaced_sheet
+        real_zip = sw._write_zip_replaced_parts
         monkeypatch.setattr(
-            sw, "_write_zip_replaced_sheet",
+            sw, "_write_zip_replaced_parts",
             lambda *a, **kw: (calls.__setitem__("zip", calls["zip"] + 1),
                               real_zip(*a, **kw))[1])
 
@@ -1171,7 +1171,7 @@ class TestPerformanceCounts:
     def _instrument(self, monkeypatch):
         import waste_anomaly.source_writer as sw
         counts = {"zip": 0, "opens": 0}
-        real_zip = sw._write_zip_replaced_sheet
+        real_zip = sw._write_zip_replaced_parts
         real_open = sw.load_workbook
 
         def zip_spy(*a, **kw):
@@ -1182,7 +1182,7 @@ class TestPerformanceCounts:
             counts["opens"] += 1
             return real_open(*a, **kw)
 
-        monkeypatch.setattr(sw, "_write_zip_replaced_sheet", zip_spy)
+        monkeypatch.setattr(sw, "_write_zip_replaced_parts", zip_spy)
         monkeypatch.setattr(sw, "load_workbook", open_spy)
         return counts
 
