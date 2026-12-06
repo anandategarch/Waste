@@ -57,12 +57,14 @@ class TestSetupBatV2222:
         cfg = json.loads(
             (REPO / "waste_anomaly" / "config.json").read_text(
                 encoding="utf-8"))
-        assert APP_VERSION == __version__ == cfg.get("version") == "2.22.2"
+        # v2.23.0 — literal pin dipindah ke test_v230 (per versi);
+        # test ini kini memastikan SEMUA situs versi sinkron.
+        assert APP_VERSION == __version__ == cfg.get("version")
 
     def test_readme_v2222(self):
         readme = (REPO / "README.md").read_text(encoding="utf-8")
         assert "v2.22.2" in readme          # banner + changelog
-        assert "1.396 test" in readme
+        assert "1.448 test" in readme
         # baris troubleshooting koneksi/DNS + syarat internet saat SETUP
         assert "getaddrinfo" in readme
         assert "flushdns" in readme

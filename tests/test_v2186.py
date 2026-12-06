@@ -346,4 +346,4 @@ class TestVersi:
         from waste_anomaly import __version__
         from waste_anomaly.utils import load_config
         assert APP_VERSION == __version__ == \
-            load_config().get("version") == "2.22.2"
+            load_config().get("version") == "2.23.0"
