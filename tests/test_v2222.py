@@ -64,7 +64,7 @@ class TestSetupBatV2222:
     def test_readme_v2222(self):
         readme = (REPO / "README.md").read_text(encoding="utf-8")
         assert "v2.22.2" in readme          # banner + changelog
-        assert "1.448 test" in readme
+        assert "1.470 test" in readme
         # baris troubleshooting koneksi/DNS + syarat internet saat SETUP
         assert "getaddrinfo" in readme
         assert "flushdns" in readme

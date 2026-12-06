@@ -2,6 +2,12 @@
 setlocal EnableExtensions
 chcp 65001 >nul
 cd /d "%~dp0"
+REM v2.23.1 - DEEP AUDIT: fix 28 kegagalan CI (serialisasi openpyxl
+REM tanpa lxml: <v /> & <dimension /> ber-spasi) + 10 perbaikan
+REM audit engine transfer (baris sparse, preferensi basi, calcChain
+REM rels, validasi hari, entitas XML).
+REM v2.23.0 - PINDAH KETERANGAN: transfer nilai antar kategori via
+REM staging Update nilai (satu transaksi per file).
 REM v2.22.0 - Update nilai: TRUE BATCH WRITER (satu file = satu
 REM transaksi) + progres real-time + anti-korupsi grup multi-baris.
 REM v2.22.1 - commit file MURNI ATOMIK: fallback in-place dihapus
