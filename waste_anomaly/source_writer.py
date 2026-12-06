@@ -434,10 +434,21 @@ def _replace_cell_v_xml(xml_str: str, cell_ref: str,
         # '<c r=..><v/></c>') → <v> baru DITAMBAHKAN setelahnya → dua
         # anak <v> = XML invalid → file sumber KORUP sebelum verifikasi
         # jalan. Pola baru meng-cover dua-duanya dan MENGGANTI.
-        v_pat = re.compile(r'<v(?:/>|>[^<]*</v>)')
+        # v2.23.1 CI FIX (akar 28 kegagalan CI): openpyxl TANPA lxml
+        # (etree_write_cell — kondisi runner CI; lxml bukan dependensi
+        # requirements.txt) menserialisasi sel formula TANPA cache sbg
+        # '<v />' — self-closing dgn SPASI. Pola v2.18.0 '<v(?:/>|...)'
+        # TIDAK match bentuk ber-spasi → cabang "tambah <v>" → DUA anak
+        # <v> = XML invalid → verifikasi baca-ulang None → 28 test CI
+        # merah (test_1..test_17 + J + worker E2E) padahal lokal hijau
+        # (lxml terpasang → '<v></v>' ter-match). '\s*' menutup SEMUA
+        # bentuk: <v/>, <v />, <v\n/> + pasangan <v>..</v> / <v></v>.
+        v_pat = re.compile(r'<v(?:\s*/>|>[^<]*</v>)')
         v_m = v_pat.search(inner)
         if v_m:
-            old_val = None if v_m.group(0) == "<v/>" else v_m.group(0)[3:-4]
+            raw_v = v_m.group(0)
+            old_val = (None if raw_v.endswith("/>")
+                       else raw_v[3:-4])
             new_inner = (inner[:v_m.start()] + f'<v>{new_value_str}</v>'
                          + inner[v_m.end():])
         else:
@@ -1062,7 +1073,10 @@ def _cancel_checkpoint(cancel_check: Callable[[], bool] | None,
 _ROW_OPEN_PAT = re.compile(r"<row\b([^>]*)>")
 _ROW_R_PAT = re.compile(r'\br="(\d+)"')
 _CELL_TAG_PAT = re.compile(r"<c\b([^>]*?)(/?)>")
-_V_PAT = re.compile(r"<v(?:/>|>([^<]*)</v>)")
+# v2.23.1: '\s*' utk bentuk '<v />' (openpyxl tanpa lxml — lihat
+# komentar _replace_cell_v_xml). Jalur BACA: '<v />' → None = tanpa
+# nilai (semantik sama dgn '<v/>').
+_V_PAT = re.compile(r"<v(?:\s*/>|>([^<]*)</v>)")
 _CELL_REF_PAT = re.compile(r"([A-Z]+)(\d+)")
 
 
@@ -1217,6 +1231,23 @@ def _xml_unescape(s: str) -> str:
         out = out.replace(b, a)
     # entitas numerik umum
     out = out.replace("&#10;", "\n").replace("&#13;", "\r").replace("&#9;", "\t")
+    # v2.23.1 (audit #6): entitas lain yg ditulis Excel / serializer lain
+    # di konten teks — apostrof, kutip, dan entitas numerik desimal/heksa.
+    # Tanpa ini identitas/KETERANGAN hasil parsing inline tak cocok dgn
+    # teks staging (konflik palsu / verifikasi teks baris baru gagal).
+    out = out.replace("&apos;", "'").replace("&quot;", '"')
+    def _num_ent(m, base=10):
+        try:
+            cp = int(m.group(1), base)
+            # Surrogate D800-DFFF tak bisa di-encode UTF-8 (XML output
+            # akan crash) — biarkan sbg teks entitas aslinya.
+            if 0xD800 <= cp <= 0xDFFF:
+                return m.group(0)
+            return chr(cp)
+        except (ValueError, OverflowError):
+            return m.group(0)
+    out = re.sub(r"&#(\d+);", _num_ent, out)
+    out = re.sub(r"&#[xX]([0-9A-Fa-f]+);", lambda m: _num_ent(m, 16), out)
     return out
 
 
@@ -1285,25 +1316,42 @@ def _rebuild_shared_strings_xml(orig_xml: str, ss_list: list[str],
     if insert_at == -1:
         raise SourceWriteError(
             "sharedStrings.xml tak punya </sst> — struktur tak dikenal")
+    # v2.23.1 (audit #9): SEMUA <si> dihitung — termasuk bentuk self-
+    # closing <si/> dan ber-atribut <si ...> (dulu hanya "<si>" persis;
+    # selisihnya membuat entry terakhir terduplikasi saat rebuild).
+    n_orig_si = len(re.findall(r"<si\b[^>]*>", orig_xml))
     # <si> baru = entri list di belakang jumlah <si> asli (append-only).
-    n_orig_si = orig_xml.count("<si>")
     new_si = "".join(f"<si><t>{_xml_escape(s)}</t></si>"
                      for s in ss_list[n_orig_si:])
     if len(ss_list) < n_orig_si:
         raise SourceWriteError(
             "internal: shared string list lebih pendek dr XML asli")
-    # count lama dari atribut; default = jumlah <si> asli (defensif).
-    m = re.search(r'count="(\d+)"', orig_xml)
-    old_count = int(m.group(1)) if m else n_orig_si
-    out = (orig_xml[:insert_at] + new_si + orig_xml[insert_at:])
-    out = re.sub(r'count="\d+"', f'count="{old_count + added_refs}"', out,
-                 count=1)
-    out = re.sub(r'uniqueCount="\d+"', f'uniqueCount="{len(ss_list)}"',
-                 out, count=1)
-    if "uniqueCount" not in out:
-        # workbook tanpa uniqueCount → tambahkan di <sst ...>
-        out = out.replace("<sst ", f'<sst uniqueCount="{len(ss_list)}" ', 1)
-    return out
+    # v2.23.1 (audit #9): atribut count/uniqueCount hanya disentuh pada
+    # TAG <sst> terbuka. Regex lama 'count="\d+"' pertama- mana-saja
+    # bisa mengenai TEKS user dalam <si><t>count="71"</t> bila tag sst
+    # tak ber-atribut count → teks user berubah diam-diam.
+    m_sst = re.search(r"<sst\b[^>]*>", orig_xml)
+    if m_sst is None:
+        raise SourceWriteError(
+            "sharedStrings.xml tak punya tag <sst> — struktur tak dikenal")
+    sst_tag = m_sst.group(0)
+    m_count = re.search(r'\bcount="(\d+)"', sst_tag)
+    old_count = int(m_count.group(1)) if m_count else n_orig_si
+    new_count = old_count + added_refs
+    new_tag = sst_tag
+    if m_count:
+        new_tag = re.sub(r'\bcount="\d+"', f'count="{new_count}"',
+                         new_tag, count=1)
+    else:
+        new_tag = new_tag.replace("<sst", f'<sst count="{new_count}"', 1)
+    if re.search(r'\buniqueCount="\d+"', new_tag):
+        new_tag = re.sub(r'\buniqueCount="\d+"',
+                         f'uniqueCount="{len(ss_list)}"', new_tag, count=1)
+    else:
+        new_tag = new_tag.replace("<sst", f'<sst uniqueCount="{len(ss_list)}"', 1)
+    return (orig_xml[:m_sst.start()] + new_tag
+            + orig_xml[m_sst.end():insert_at] + new_si
+            + orig_xml[insert_at:])
 
 
 _ROW_CLOSE_PAT = re.compile(r"</row>")
@@ -1334,19 +1382,19 @@ def _read_row_typed(row_xml: str,
         tm = re.search(r'\st="([^"]*)"', attrs or "")
         t = tm.group(1) if tm else None
         if t == "s":
-            vm = re.search(r"<v(?:/>|>([^<]*)</v>)", inner)
+            vm = re.search(r"<v(?:\s*/>|>([^<]*)</v>)", inner)
             out[letter] = f"<SST:{vm.group(1)}>" if vm and vm.group(1) else ""
         elif t == "inlineStr":
             tm2 = re.search(r"<t(?:[^>]*)>([^<]*)</t>", inner)
             out[letter] = _xml_unescape(tm2.group(1)) if tm2 else ""
         elif t == "str":
-            vm = re.search(r"<v(?:/>|>([^<]*)</v>)", inner)
+            vm = re.search(r"<v(?:\s*/>|>([^<]*)</v>)", inner)
             out[letter] = _xml_unescape(vm.group(1)) if vm and vm.group(1) else ""
         elif t in ("b", "e"):
-            vm = re.search(r"<v(?:/>|>([^<]*)</v>)", inner)
+            vm = re.search(r"<v(?:\s*/>|>([^<]*)</v>)", inner)
             out[letter] = (vm.group(1) or "") if vm else ""
         else:  # numerik (t=None/"n")
-            vm = re.search(r"<v(?:/>|>([^<]*)</v>)", inner)
+            vm = re.search(r"<v(?:\s*/>|>([^<]*)</v>)", inner)
             out[letter] = (vm.group(1) or "") if vm else ""
     return out
 
@@ -1452,7 +1500,12 @@ def _build_new_row_xml(src_row_xml: str, new_r: int,
         attrs = attrs[:-1].rstrip()
     open_tag = f'<row r="{new_r}"{attrs}>'
     total_s_refs = 0
-    cells_out: list[str] = []
+    # v2.23.1 (audit #1): sel disimpan sbg (col_index, xml) lalu di-SORT
+    # kolom naik — baris baru boleh berisi sel hari yg TIDAK ada di baris
+    # sumber (baris sparse — ekspor non-Excel): sel tsb DIBUAT bernilai 0
+    # supaya verifikasi (31 hari) & TOTAL konsisten. Tanpa sort, sel hasil
+    # sisipan bisa keluar urutan kolom (XLSX menuntut urut naik).
+    cells_out: list[tuple[int, str]] = []
     day_letters_rev = {v: k for k, v in day_letters.items()}
     # kolom hari pertama & terakhir (utk formula TOTAL = SUM(1..31))
     day_cols = sorted(day_letters.values(),
@@ -1476,6 +1529,7 @@ def _build_new_row_xml(src_row_xml: str, new_r: int,
     else:
         ket_cell = (f'<c r="{ket_letter}{new_r}" t="inlineStr"{ket_style}>'
                     f'<is><t>{_xml_escape(str(ket_val))}</t></is></c>')
+    emitted_days: set[str] = set()
     for cm in _CELL_FULL_PAT.finditer(src_row_xml):
         attrs_c = cm.group(1) if cm.group(1) is not None else cm.group(3)
         inner = cm.group(2) or ""
@@ -1483,33 +1537,47 @@ def _build_new_row_xml(src_row_xml: str, new_r: int,
         if rm is None:
             continue  # sel tanpa r= (jarang) — tak dibawa
         letter = rm.group(1)
+        col_i = column_index_from_string(letter)
         # style attr utk di-preserve
         sm = re.search(r'\bs="(\d+)"', attrs_c or "")
         s_attr = f' s="{sm.group(1)}"' if sm else ""
         t_m = re.search(r'\st="([^"]*)"', attrs_c or "")
         t_val = t_m.group(1) if t_m else None
         if letter == ket_letter:
-            cells_out.append(ket_cell)
+            cells_out.append((col_i, ket_cell))
         elif letter == total_letter:
             formula = (f"SUM({first_day_l}{new_r}:{last_day_l}{new_r})"
                        if first_day_l else "0")
-            cells_out.append(
+            cells_out.append((col_i,
                 f'<c r="{total_letter}{new_r}"{s_attr}>'
-                f'<f>{formula}</f><v>{_fmt_xml_num(total_value)}</v></c>')
+                f'<f>{formula}</f><v>{_fmt_xml_num(total_value)}</v></c>'))
         elif letter in day_letters_rev:
             day = day_letters_rev[letter]
+            emitted_days.add(day)
             val = day_values.get(day, 0.0)
-            cells_out.append(
+            cells_out.append((col_i,
                 f'<c r="{letter}{new_r}"{s_attr}>'
-                f'<v>{_fmt_xml_num(val)}</v></c>')
+                f'<v>{_fmt_xml_num(val)}</v></c>'))
         else:
             # Sel identitas/teks/angka lain — clone utuh, ref direbase.
             cell = cm.group(0)
             cell = _rebase_cell_refs(cell, int(rm.group(2)), new_r)
-            cells_out.append(cell)
+            cells_out.append((col_i, cell))
             if t_val == "s":
                 total_s_refs += 1
-    return (open_tag + "".join(cells_out) + "</row>", total_s_refs)
+    # Sel hari yg absen di baris sumber (sparse) → dibuat bernilai 0
+    # (dgn nilai transfer utk hari terpilih bila baris sumber tak punya
+    # selnya — nilai tetap utuh, tak hilang diam-diam).
+    for day, letter in day_letters.items():
+        if day in emitted_days:
+            continue
+        val = day_values.get(day, 0.0)
+        cells_out.append((
+            column_index_from_string(letter),
+            f'<c r="{letter}{new_r}"><v>{_fmt_xml_num(val)}</v></c>'))
+    cells_out.sort(key=lambda t: t[0])
+    return (open_tag + "".join(x[1] for x in cells_out) + "</row>",
+            total_s_refs)
 
 
 def _write_zip_replaced_parts(source_path: Path,
@@ -2049,8 +2117,15 @@ def write_update_ops(
                 f"Sheet '{sheet_name}' tidak ada di workbook. Tersedia: "
                 f"{', '.join(wb_ro.sheetnames[:5])}")
         ws = wb_ro[sheet_name]
+        # v2.23.1 (audit #4): batas eksplisit min/max_col — workbook dgn
+        # <dimension> degenerate (mis. ref="A1" — ditulis tool lain)
+        # membuat openpyxl read_only memangkas baris header ke 1 sel;
+        # batas eksplisit melewati dimensi (None di luar data nyata,
+        # aman di-skip). 128 = langit-langit jauh di atas rekap nyata
+        # (42 kolom) — cukup utk semua layout sah.
         header_iter = ws.iter_rows(min_row=header_row_1,
-                                   max_row=header_row_1, values_only=True)
+                                   max_row=header_row_1, min_col=1,
+                                   max_col=128, values_only=True)
         try:
             header_vals = next(header_iter)
         except StopIteration:
@@ -2090,6 +2165,24 @@ def write_update_ops(
                     f"Hari {day_s} (baris {r}) tidak ada di header sheet "
                     f"'{sheet_name}' (baris {header_row_1}). Kolom hari "
                     f"tersedia: {', '.join(sorted(day_col_map, key=int))}")
+    # v2.23.1 (audit #5): hari TRANSFER di luar peta header → gagal
+    # per-entry dgn pesan ramah (dulu KeyError mentah 'day_letters[d]'
+    # di FASE 4/6 bila staging & header tak sinkron — header diedit /
+    # file stale / kolom zero-padded).
+    if specs:
+        avail_days = ", ".join(sorted(day_col_map, key=int)) or "—"
+        for s in specs:
+            bad_days = sorted(
+                (d for d in s["days"] if d not in day_col_map),
+                key=lambda x: int(x) if str(x).lstrip("-").isdigit() else 0)
+            if bad_days:
+                _terr(s["entry_ref"],
+                      f"Hari {', '.join(bad_days)} tidak ada di header sheet "
+                      f"'{sheet_name}' (kolom hari tersedia: {avail_days}) "
+                      f"— transfer dibatalkan.",
+                      src_row=s["src_row"])
+                s["invalid"] = True
+        specs = [s for s in specs if not s.get("invalid")]
     _cancel_checkpoint(cancel_check, "setelah resolve sheet")
 
     # Kolom transfer wajib — bila tak lengkap, SEMUA transfer gagal
@@ -2225,22 +2318,34 @@ def write_update_ops(
                 (s["ident"], s["ket_tujuan_norm"]), [])
             pref = s.get("target_row_pref")
             target: int | None
-            if isinstance(pref, int) and pref in candidates:
-                target = pref
+            # v2.23.1 (audit #2): preferensi baris tujuan dari dialog yg
+            # sudah BASI (tak lagi cocok identitas) → GAGAL jujur dgn
+            # pesan jelas — JANGAN diam-diam retarget ke satu-satunya
+            # kandidat lain (spec D: pilihan eksplisit, tanpa substitusi
+            # senyap; J.8 tak selalu menyelamatkan bila nilai tujuan
+            # 0==0). Kandidat kosong + pref basi juga gagal (dulu jatuh
+            # ke cabang "baris baru" — nomor baris pilihan diabaikan).
+            if isinstance(pref, int):
+                if pref in candidates:
+                    target = pref
+                else:
+                    rows_txt = (", ".join(f"#{c}" for c in candidates[:12])
+                                or "tak ada")
+                    _terr(s["entry_ref"],
+                          f"Baris tujuan pilihan #{pref} tak lagi cocok "
+                          f"identitas — kandidat kini: {rows_txt}. Buka "
+                          f"pop-up Pindah Keterangan ulang.", src_row=r)
+                    s["invalid"] = True
+                    continue
             elif len(candidates) == 1:
                 target = candidates[0]
             elif len(candidates) > 1:
                 rows_txt = ", ".join(f"#{c}" for c in candidates[:12])
-                if isinstance(pref, int):
-                    msg = (f"Baris tujuan pilihan #{pref} tak lagi cocok "
-                           f"identitas — kandidat kini: {rows_txt}. Buka "
-                           f"pop-up Pindah Keterangan ulang.")
-                else:
-                    msg = (f"KETERANGAN '{s['ket_tujuan']}' punya "
-                           f"{len(candidates)} baris cocok identitas "
-                           f"({rows_txt}) — pilih SATU baris via pop-up "
-                           f"Pindah Keterangan (spec D: tak boleh memilih "
-                           f"acak / menggabung diam-diam).")
+                msg = (f"KETERANGAN '{s['ket_tujuan']}' punya "
+                       f"{len(candidates)} baris cocok identitas "
+                       f"({rows_txt}) — pilih SATU baris via pop-up "
+                       f"Pindah Keterangan (spec D: tak boleh memilih "
+                       f"acak / menggabung diam-diam).")
                 _terr(s["entry_ref"], msg, src_row=r)
                 s["invalid"] = True
                 continue
@@ -2607,7 +2712,14 @@ def write_update_ops(
         # Perbarui <dimension> ke baris terakhir baru.
         max_row_new = max(
             [last_row] + list(append_rows)) if append_rows else last_row
-        dim_pat = re.compile(r'<dimension ref="([A-Z]+\d+):([A-Z]+)(\d+)"/>')
+        # v2.23.1 CI FIX: openpyxl TANPA lxml menserialisasi self-closing
+        # elemen dgn SPASI ('<dimension ref="A1:AP11" />') — pola lama
+        # '...(\d+)"/>' tak match → dimension TAK diperbarui → baris
+        # baru #12 tak terlihat oleh openpyxl read_only (max_row dari
+        # dimension) → "baris 12 tak terbaca ulang" (5 test CI merah).
+        # '\s*/>' menutup kedua bentuk (dgn/tanpa spasi).
+        dim_pat = re.compile(
+            r'<dimension ref="([A-Z]+\d+):([A-Z]+)(\d+)"\s*/>')
         dm = dim_pat.search(new_sheet_xml)
         if dm:
             new_sheet_xml = dim_pat.sub(
@@ -2626,7 +2738,8 @@ def write_update_ops(
     replace_parts: dict[str, str] = {sheet_xml_path: new_sheet_xml}
     drop_parts: set[str] = set()
     if ss_xml is not None and (ss_added_refs > 0
-                               or len(ss_list) != ss_xml.count("<si>")):
+                               or len(ss_list)
+                               != len(re.findall(r"<si\b[^>]*>", ss_xml))):
         replace_parts[_SST_PART] = _rebuild_shared_strings_xml(
             ss_xml, ss_list, ss_added_refs)
     if new_row_specs:
@@ -2637,6 +2750,16 @@ def write_update_ops(
         try:
             with zipfile.ZipFile(src, "r") as zf:
                 ct_xml = zf.read(_CONTENT_TYPES_PART).decode("utf-8")
+                wb_rels_xml = zf.read(
+                    "xl/_rels/workbook.xml.rels").decode("utf-8")
+        except KeyError as exc:
+            # [Content_Types] selalu ada; rels workbook absen = ZIP aneh —
+            # jadikan rels no-op (part calcChain sendiri tetap di-drop).
+            if "workbook.xml.rels" in str(exc):
+                wb_rels_xml = ""
+            else:
+                raise SourceWriteError(
+                    f"Gagal membaca [Content_Types].xml: {exc}") from exc
         except Exception as exc:
             raise SourceWriteError(
                 f"Gagal membaca [Content_Types].xml: {exc}") from exc
@@ -2644,6 +2767,17 @@ def write_update_ops(
             r'<Override PartName="/xl/calcChain\.xml"[^>]*/>', "", ct_xml)
         if ct_new != ct_xml:
             replace_parts[_CONTENT_TYPES_PART] = ct_new
+        # v2.23.1 (audit #3): Relationship menuju calcChain.xml di
+        # xl/_rels/workbook.xml.rels ikut dibuang — rels menggantung
+        # menunjuk part yg dihapus = OPC invalid (Excel tertentu menawar
+        # dialog "repair"). Target bisa relatif ("calcChain.xml") atau
+        # absolut ("/xl/calcChain.xml").
+        if wb_rels_xml:
+            rels_new = re.sub(
+                r'<Relationship\b[^>]*Target="(?:/xl/)?calcChain\.xml"'
+                r'[^>]*/>\s*', "", wb_rels_xml)
+            if rels_new != wb_rels_xml:
+                replace_parts["xl/_rels/workbook.xml.rels"] = rels_new
     tmp_out = src.with_suffix(f".tmp_write.{os.getpid()}")
     try:
         _write_zip_replaced_parts(src, replace_parts, drop_parts, tmp_out)
