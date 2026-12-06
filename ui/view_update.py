@@ -401,8 +401,18 @@ class UpdateView(QWidget):
         entries = self._ctx.pending_updates
         # v2.23.0 — checklist tahap mengikuti campuran operasi staging
         # (ada entry transfer → 10 tahap; murni nilai → 8 tahap).
-        self._rebuild_stage_grid(any(_entry_op(e) == "transfer"
-                                     for e in entries))
+        # v2.23.1 (audit #7): rebuild grid HANYA saat worker tak jalan.
+        # mark_update_status memancarkan updates_changed PER ENTRY di
+        # tengah batch (lihat _on_progress) — rebuild saat itu
+        # menghancurkan semua tanda tahap ✓/▶ yg terkumpul (grid dibangun
+        # ulang → kembali "• pending"), dan tanda FAILED/CANCELLED di
+        # tahap berjalan bisa hilang senyap (regresi v2.22.0→v2.23.0 —
+        # v2.22.0 membangun grid 1× saat run dimulai). _on_done me-reset
+        # _worker=None sebelum memanggil refresh() → grid tetap dibangun
+        # ulang setelah run selesai.
+        if self._worker is None:
+            self._rebuild_stage_grid(any(_entry_op(e) == "transfer"
+                                         for e in entries))
         self._table.setRowCount(0)
         for i, e in enumerate(entries):
             self._table.insertRow(i)
@@ -590,9 +600,13 @@ class UpdateView(QWidget):
                 "Tunggu sebentar lalu coba lagi.")
             return
         entries = self._ctx.pending_updates
-        n_pending = self._ctx.pending_unprocessed_count()
+        # v2.23.1 (audit #10b): pending_unprocessed_count() SUDAH
+        # mencakup pending + failed (status != done) — menambah n_fail
+        # lagi menghitung ganda (3 pending + 2 failed ditampilkan
+        # "5 + 2 retry = 7 operasi" padahal 5).
+        n_to_process = self._ctx.pending_unprocessed_count()
         n_fail = sum(1 for e in entries if e.get("status") == "failed")
-        n_to_process = n_pending + n_fail
+        n_pending = n_to_process - n_fail
         if n_to_process == 0:
             QMessageBox.information(
                 self, "Tidak ada yang diproses",

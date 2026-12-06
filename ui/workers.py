@@ -774,12 +774,23 @@ class BatchUpdateWorker(QThread):
                 n_tr_failed = sum(
                     1 for tr in result.get("transfer_results", [])
                     if not tr.get("ok"))
+                # v2.23.1 (audit #10): ok file = ok ENGINE — jalur early-
+                # return write_update_ops (semua entry invalid saat
+                # VALIDATING / kolom identitas tak ada) TIDAK raise;
+                # dulu file tetap dicatat ok=True → ringkasan "0 file
+                # bermasalah" padahal semua entry gagal (sukses palsu
+                # tingkat file; entry sendiri sudah jujur gagal).
+                file_ok = bool(result.get("ok", True))
                 file_results.append({
-                    "file": src_name, "ok": True,
+                    "file": src_name, "ok": file_ok,
                     "rows": result.get("rows_written", rows_f),
                     "cells": result.get("cells_written", cells_f),
                     "totals": result.get("totals_updated", 0),
-                    "entries": len(idxs), "error": "", "rescue": "",
+                    "entries": len(idxs),
+                    "error": "" if file_ok else (
+                        "semua entry file ini gagal validasi (file tak "
+                        "diubah — lihat kolom Status)"),
+                    "rescue": "",
                     "transfers_ok": result.get("transfers_ok", 0),
                     "transfers_failed": n_tr_failed,
                     "rows_created": result.get("rows_created", 0),
@@ -839,9 +850,13 @@ class BatchUpdateWorker(QThread):
                     processed_cells=base_cells, total_cells=total_cells_all,
                     message=f"GAGAL '{src_name}': {msg[:120]}"))
             else:
-                base_rows += rows_f
-                base_cells += cells_f
-                files_done += 1
+                # v2.23.1 (audit #10): file early-return ok=False tak
+                # menambah angka progres baris/sel (tak ada yg ditulis)
+                # dan tak dihitung sbg file selesai.
+                if result.get("ok", True):
+                    base_rows += rows_f
+                    base_cells += cells_f
+                    files_done += 1
 
         duration = time.perf_counter() - t0
         files_failed = sum(1 for fr in file_results if not fr["ok"])
