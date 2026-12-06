@@ -5,9 +5,8 @@ Mengunci 6 fix gelombang 2 (temuan audit V26):
             terpilih / double-klik membawa 12 sinyal + ANOMALY REASONS +
             kolom peer/MAX ke panel detail (bukan irisan 7 kolom TABLE_COLS
             yang membuat 12 chip sinyal selalu abu-abu).
-- V26-H4  : KpiStrip breakdown satuan memakai kolom 'total' + 'share_pct'
-            unit_summary (fallback lama 'rows' = jumlah baris ditampilkan
-            seolah total waste).
+            (V26-H4 breakdown satuan dihapus di v2.23.2 — caption meta
+            "Satuan — … (agregat lintas satuan, indikatif)" dicabut.)
 - V26-M1/L2: fmt_cell memformat numpy int/float (pemisah ribuan + rata
             kanan) dan menelan pd.NA/NaT/NaN.
 - V26-M3  : tabel >3000 baris → word-wrap MATI + elide kanan '…' (teks
@@ -194,48 +193,6 @@ class TestV270FullRecord:
         assert t.isColumnHidden(1)
         assert not t.isColumnHidden(0)
         assert not t.isColumnHidden(3)
-
-
-# ============================================================
-# FIX 2 (V26-H4) — KpiStrip breakdown satuan
-# ============================================================
-
-class TestV270KpiUnitNote:
-    def test_unit_note_pakai_total_bukan_rows(self):
-        _qapp()
-        from ui.widgets import KpiStrip
-        df = pd.DataFrame({
-            "SATUAN": ["GR", "GR", "GR", "KG"],
-            "TOTAL": [1000.0, 1000.0, 1000.0, 500.0],
-            "NAMA BARANG": ["a", "b", "c", "d"],
-        })
-        note = KpiStrip()._unit_note(df)
-        # total GR = 3.000,0 (bukan jumlah baris 3 → 'GR: 3,0')
-        assert "GR: 3.000,0" in note
-        assert "GR: 3,0" not in note
-        # share_pct ikut ditampilkan (85,7% dari total 3.500)
-        assert "(85,7%)" in note
-        assert "(14,3%)" in note
-        assert "indikatif" in note
-
-    def test_update_from_menulis_catatan_satuan(self):
-        _qapp()
-        from ui.widgets import KpiStrip
-        df = pd.DataFrame({
-            "SATUAN": ["GR", "KG"],
-            "TOTAL": [3000.0, 500.0],
-            "NAMA BARANG": ["a", "b"],
-        })
-        strip = KpiStrip()
-        strip.update_from(df, 2)
-        assert fmt_id(3000.0, 1) in strip.lbl_units.text()
-        assert "rows" not in strip.lbl_units.text()
-
-    def test_unit_note_df_tanpa_kolom_satuan_kosong(self):
-        _qapp()
-        from ui.widgets import KpiStrip
-        note = KpiStrip()._unit_note(pd.DataFrame({"TOTAL": [1.0]}))
-        assert note == ""
 
 
 # ============================================================

@@ -2,6 +2,11 @@
 setlocal EnableExtensions
 chcp 65001 >nul
 cd /d "%~dp0"
+REM v2.23.2 - UI CLEANUP: caption meta bergaya "AI slop" dicabut
+REM ([KPI terfilter: X dari Y baris], "Satuan - ... (agregat lintas
+REM satuan, indikatif)", subjudul judul tabel Hari, label hitungan
+REM "(dari M baris data)" / "K dari M anomali punya bukti hari",
+REM bullet Bantuan "Jawaban untuk: ...").
 REM v2.23.1 - DEEP AUDIT: fix 28 kegagalan CI (serialisasi openpyxl
 REM tanpa lxml: <v /> & <dimension /> ber-spasi) + 10 perbaikan
 REM audit engine transfer (baris sparse, preferensi basi, calcChain

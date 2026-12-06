@@ -3556,7 +3556,6 @@ class AnomaliView(FollowupTableMixin, QWidget):
         # v2.16.1 — refresh pilihan kolom SortControl sesuai dataset baru
         if self._sort is not None:
             self._sort.refresh_columns()
-        full = len(self._ctx.df) if self._ctx.df is not None else 0
         if len(shown) == 0:
             # v2.18.7: pesan 0-baris dibedakan per penyebab — filter
             # follow-up aktif tapi belum ada centangan vs filter/skor
@@ -3571,15 +3570,13 @@ class AnomaliView(FollowupTableMixin, QWidget):
                                         "filter atau ambang skor.")
         else:
             self._lbl_count.setText(
-                f"{fmt_id(len(shown))} grup item×cabang tampil (dari "
-                f"{fmt_id(full)} baris data)")
+                f"{fmt_id(len(shown))} grup item×cabang tampil")
         self._refresh_kpi()
 
     def _refresh_kpi(self) -> None:
         filtered = self._ctx.filtered_df()
-        full = len(self._ctx.df) if self._ctx.df is not None else 0
         if filtered is not None:
-            self._kpi.update_from(filtered, full)
+            self._kpi.update_from(filtered)
 
     # ------------------------------------------------------------
     # v2.16.0 — handler signal koreksi hari dari pop-up detail

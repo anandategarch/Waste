@@ -155,7 +155,6 @@ potensi, jumlah cabang/item, dst. — hasil siap di tab lain.</li>
 </ul>
 <h3>Tab Hari Mencurigakan</h3>
 <ul>
-<li>Jawaban untuk: "potensi salah angka terjadi di <b>tanggal berapa</b> (1–31)?"</li>
 <li>Bukti hari = angka jauh di atas cabang lain di hari sama (mis. 404×), atau ≥ {share_warn}% waste sebulan di satu hari, atau pola 10× (salah ketik), atau waste cuma 1 hari.</li>
 <li>Kolom ALASAN HARI merangkum buktinya dalam satu kalimat; <b>klik-ganda baris</b> (atau Enter) = pop-up dengan peta hari.</li>
 <li><b>Centang ✓ di kolom pertama</b> atau tombol <b>☑ Masuk Follow Up</b> di pop-up detail = kumpulkan baris ini ke daftar Follow Up; tombol <b>☑ Centang yang tampil</b> = centang massal hasil filter.</li>

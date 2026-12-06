@@ -1695,9 +1695,9 @@ class KpiCard(QFrame):
 
 
 class KpiStrip(QWidget):
-    """6 KPI + breakdown satuan (logika _update_kpi_values v2.5.1).
+    """6 KPI (logika _update_kpi_values v2.5.1).
 
-    Nilai mengikuti df TERFILTER (DD-M3) — konteks "[X dari N baris]" jujur.
+    Nilai mengikuti df TERFILTER (DD-M3).
     """
 
     def __init__(self, parent: QWidget | None = None) -> None:
@@ -1738,15 +1738,9 @@ class KpiStrip(QWidget):
                                   self.kpi_cabang, self.kpi_total)):
             gl.addWidget(card, 0, i)
         lay.addWidget(row)
-        self.lbl_units = WLabel("", self)
-        self.lbl_units.setObjectName("hint")
-        lay.addWidget(self.lbl_units)
-        self.lbl_context = WLabel("", self)
-        self.lbl_context.setObjectName("hint")
-        lay.addWidget(self.lbl_context)
 
-    def update_from(self, df: pd.DataFrame, full_len: int) -> None:
-        """Perbarui nilai KPI dari df terfilter (konteks = full_len)."""
+    def update_from(self, df: pd.DataFrame) -> None:
+        """Perbarui nilai KPI dari df terfilter."""
         if df is None:
             return
         total = len(df)
@@ -1765,43 +1759,6 @@ class KpiStrip(QWidget):
         self.kpi_review.set_value(fmt_id(review))
         self.kpi_waste.set_value(fmt_id(total_waste, 1))
         self.kpi_cabang.set_value(fmt_id(cabang))
-        self.lbl_context.setText(
-            f"[KPI terfilter: {fmt_id(total)} dari {fmt_id(full_len)} baris]")
-        # P5: breakdown satuan — total waste mencampur satuan (indikatif)
-        self.lbl_units.setText(self._unit_note(df))
-
-    def _unit_note(self, df: pd.DataFrame) -> str:
-        try:
-            from waste_anomaly.temporal import unit_summary
-            us = unit_summary(df)
-            if us is None or us.empty:
-                return ""
-            parts = []
-            cols = list(us.columns)
-            name_col = cols[0]
-            # v2.7.0 (V26-H4): skema unit_summary = SATUAN/rows/active_rows/
-            # items/total/share_pct/raw_values — 'Total_Waste' TIDAK pernah
-            # ada, fallback lama cols[1]='rows' menampilkan JUMLAH BARIS
-            # seolah total waste. Pakai kolom 'total' (waste sesungguhnya)
-            # + share_pct utk konteks.
-            val_col = "total" if "total" in cols else None
-            share_col = "share_pct" if "share_pct" in cols else None
-            for _, r in us.head(3).iterrows():
-                if val_col:
-                    part = f"{r[name_col]}: {fmt_id(float(r[val_col]), 1)}"
-                    if share_col:
-                        share = float(r[share_col])
-                        if share == share:  # bukan NaN
-                            pct = f"{share:.1f}".replace(".", ",")
-                            part += f" ({pct}%)"
-                    parts.append(part)
-                else:
-                    parts.append(str(r[name_col]))
-            if parts:
-                return "Satuan — " + " • ".join(parts) + " (agregat lintas satuan, indikatif)"
-        except Exception:
-            return ""
-        return ""
 
 
 # ============================================================

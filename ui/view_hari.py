@@ -130,9 +130,7 @@ class HariView(FollowupTableMixin, QWidget):
         hcl = QHBoxLayout(head)
         hcl.setContentsMargins(0, 0, 0, 0)
         hcl.setSpacing(8)
-        title = icon_header(
-            "Hari Mencurigakan — potensi salah angka per tanggal (1–31)",
-            "calendar", head)
+        title = icon_header("Hari Mencurigakan", "calendar", head)
         hcl.addWidget(title)
         hcl.addStretch(1)
         self._btn_expand = QPushButton("⤢ Perbesar Tabel", head)
@@ -470,8 +468,7 @@ class HariView(FollowupTableMixin, QWidget):
                 "'Semua anomali'." + skor_sfx)
         else:
             self._lbl_count.setText(
-                f"{fmt_id(n_tampil)} baris tampil • {fmt_id(n_bukti_all)} "
-                f"dari {fmt_id(len(df))} anomali punya bukti hari" + skor_sfx)
+                f"{fmt_id(n_tampil)} baris tampil" + skor_sfx)
         # Rasio terbesar utk KPI (dari shown — konsisten dgn tabel)
         rasio = None
         if "RASIO VS CABANG LAIN" in shown.columns:
