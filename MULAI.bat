@@ -2,6 +2,11 @@
 setlocal EnableExtensions
 chcp 65001 >nul
 cd /d "%~dp0"
+REM v2.24.1 - DEEP AUDIT FIX: 4 bug fitur massal dibongkar & diperbaiki
+REM (tabel Semua Baris yang Cocok tampil KOSONG — insertRow hilang;
+REM rekursi tak terbatas combo pemetaan-sama (RecursionError/freeze);
+REM pencarian SOURCE DATA membuang centangan tersembunyi SENYAP;
+REM dedup __SRC_ROW duplikat di rencana massal).
 REM v2.24.0 - PINDAH KETERANGAN MASSAL: banyak SOURCE DATA sekaligus
 REM (pemetaan asal-tujuan per SD + filter + semua hari bernilai; staging
 REM massal satu broadcast) + Semua Baris yang Cocok utk koreksi grup.

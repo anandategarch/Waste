@@ -2466,6 +2466,13 @@ def build_mass_transfer_plan(
             ident_index.setdefault((ident, ket_n), []).append(r)
 
     # Baris sumber per mapping (mask pandas per mapping — cepat).
+    # v2.24.1 (audit fix #4): __SRC_ROW duplikat di dataset (anomali
+    # loader / merge) DEDUP — baris PERTAMA menang (doktrin label_by_row).
+    # Tanpa dedup, dua baris df ber-__SRC_ROW sama menghasilkan DUA entry
+    # ber-src_rows identik → nilai sumber dihitung 2× di preview + risiko
+    # konflik J.10 yang menggelikan (dua entry identik baru ter-merge di
+    # engine bila nilai persis sama).
+    seen_src_rows: set[int] = set()
     flt_jenis = _tr_norm(filters.get("jenis") or "")
     flt_barang = _tr_norm(filters.get("barang") or "")
     flt_resto = _tr_norm(filters.get("resto") or "")
@@ -2494,6 +2501,15 @@ def build_mass_transfer_plan(
                     "sd": m["source_data"], "src_row": None,
                     "alasan": "__SRC_ROW tidak valid"})
                 continue
+            if r in seen_src_rows:
+                # v2.24.1 (audit fix #4) — duplikat __SRC_ROW: baris pertama
+                # sudah diproses; duplikat TIDAK membuat entry ganda.
+                out["skipped"].append({
+                    "sd": m["source_data"], "src_row": r,
+                    "alasan": "__SRC_ROW duplikat di dataset — baris "
+                              "pertama menang"})
+                continue
+            seen_src_rows.add(r)
             ident = identity_by_row.get(r)
             if ident is None:
                 out["skipped"].append({
@@ -3359,6 +3375,11 @@ class AllRowsStageDialog(QDialog):
         self._checks: dict[int, QCheckBox] = {}
         self._spins: dict[int, dict[str, QDoubleSpinBox]] = {}
         for i, r in enumerate(self._rows):
+            # v2.24.1 (audit fix #1): insertRow dulu — QTableWidget(0, …)
+            # TANPA insertRow membuat setCellWidget diam-diam DROPPED
+            # (index di luar rowCount = no-op Qt) → tabel tampil KOSONG
+            # padahal label bilang "N baris akan diproses".
+            self._table.insertRow(i)
             # nilai per-baris aktual (pra-ambil pemanggil dari ctx.df).
             mvals = self._mvals.get(r, {})
             cb = QCheckBox(f"#{r}")
@@ -3886,11 +3907,16 @@ class MassTransferDialog(QDialog):
         self._on_sd_selection_changed()
 
     def _selected_sds(self) -> list[str]:
+        """SOURCE DATA tercentang. v2.24.1 (audit fix #3): item tersembunyi
+        oleh pencarian TIDAK dibuang — tooltip pencarian berjanji "tampilan
+        saja — pemilihan tak berubah". Versi lama memfilter hidden →
+        centangan SD yg tak sedang terlihat hilang SENYAP dari pemetaan/
+        preview (transfer parsial tanpa sepengetahuan user). Status centang
+        = satu-satunya sumber kebenaran pilihan."""
         out = []
         for i in range(self._sd_list.count()):
             item = self._sd_list.item(i)
-            if not item.isHidden() and item.checkState() == \
-                    Qt.CheckState.Checked:
+            if item.checkState() == Qt.CheckState.Checked:
                 out.append(str(item.data(Qt.ItemDataRole.UserRole) or
                                item.text()))
         return out
@@ -4024,14 +4050,31 @@ class MassTransferDialog(QDialog):
         self._schedule_recompute()
 
     def _refill_same_tujuan(self) -> None:
+        """v2.24.1 (audit fix #2): isi ulang opsi combo TUJUAN utk asal
+        baru — blockSignals WAJIB: clear()/addItems() memancar
+        currentIndexChanged REENTRANT ke _on_same_map_changed → rekursi
+        tak terbatas (RecursionError + dialog beku) + pilihan tujuan
+        user ter-reset diam-diam. Pilihan tujuan lama DIPERTAHANKAN bila
+        masih valid utk asal baru."""
         asal = self._same_asal.currentText()
+        keep = self._same_tujuan.currentText()
         opts = [v for v in self._ket_global
                 if _tr_norm(v) != _tr_norm(asal)]
+        self._same_tujuan.blockSignals(True)
         self._same_tujuan.clear()
         self._same_tujuan.addItems(opts)
+        if keep and any(_tr_norm(v) == _tr_norm(keep) for v in opts):
+            self._same_tujuan.setCurrentText(keep)
+        self._same_tujuan.blockSignals(False)
 
     def _on_same_map_changed(self, *_a) -> None:
         if not self._cb_same.isChecked():
+            return
+        # v2.24.1 (audit fix #2): hanya perubahan ASAL yang mengubah opsi
+        # TUJUAN. Sinyal dari combo TUJUAN (user memilih kategori) TIDAK
+        # boleh refill — refill mereset pilihan user ke item pertama.
+        if self.sender() is self._same_tujuan:
+            self._apply_same_map()
             return
         self._refill_same_tujuan()
         self._apply_same_map()
