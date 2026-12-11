@@ -703,4 +703,4 @@ class TestVersiV231:
         from waste_anomaly import __version__
         from waste_anomaly.source_writer import load_config
         cfg = load_config()
-        assert APP_VERSION == __version__ == cfg.get("version") == "2.23.2"
+        assert APP_VERSION == __version__ == cfg.get("version") == "2.24.0"

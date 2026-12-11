@@ -150,8 +150,8 @@ class TestVersi2232:
         cfg = json.loads(
             (REPO / "waste_anomaly" / "config.json").read_text(
                 encoding="utf-8"))
-        assert APP_VERSION == __version__ == cfg.get("version") == "2.23.2"
+        assert APP_VERSION == __version__ == cfg.get("version") == "2.24.0"
 
     def test_readme_punya_versi(self):
         src = _src("README.md")
-        assert "v2.23.2" in src
+        assert "v2.24.0" in src

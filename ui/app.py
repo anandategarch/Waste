@@ -169,6 +169,40 @@ potensi, jumlah cabang/item, dst. — hasil siap di tab lain.</li>
 <li><b>💾 Ekspor Excel</b>: format rekap + kolom kosong PIC/KATEGORI/PENYEBAB utk diisi petugas (konvensi REKAP MENTAH) — hari mencurigakan ikut berwarna.</li>
 <li><b>📥 Impor File Ekspor</b>: baca kembali file hasil <b>💾 Ekspor Excel</b> (format sama persis — pilih filenya apa adanya, boleh walau sheet di-sort / di-filter / urutan barisnya diubah di Excel) → <b>semua barisnya otomatis di-centang kembali</b> ke daftar Follow Up. Cocok utk melanjutkan daftar kemarin atau memindahkan daftar antar komputer; baris yang nilainya tak ada lagi di data yang sedang dimuat tak ditampilkan (dipangkas otomatis saat data berganti). Kecocokan memakai kolom kunci + nilai hari 1–31.</li>
 </ul>
+<h3>Tab Update nilai (tampungan koreksi + Pindah Keterangan)</h3>
+<ul>
+<li><b>Alur staging:</b> koreksi nilai hari di pop-up detail (tab Anomali) →
+klik <b>➡ Pindah ke tab Update nilai</b> — koreksi <b>ditampung dulu</b> di tabel
+ini (BELUM ditulis ke file Excel). Kumpulkan beberapa koreksi, lalu klik
+<b>💾 Proses semua ke file Excel</b>: semua operasi ditulis <b>sekaligus</b>
+(satu transaksi per file sumber — validasi → tulis 1× → ganti file atomik →
+verifikasi baca-ulang; progres per tahap tampil di panel bawah). Entry gagal
+(umumnya file sedang dibuka di Excel) tetap di daftar utk diulang setelah file
+ditutup.</li>
+<li><b>Grup beberapa baris sumber</b> — dua opsi saat menampung:
+<b>Pilih Baris Tertentu</b> (koreksi hanya ke SATU baris pilihan — nilai
+per-baris tertera) atau <b>Semua Baris yang Cocok</b> (seluruh baris diproses
+sekaligus; nilai koreksi diatur <b>per baris</b> di tabel — nilai agregat grup
+tidak pernah disebar ke semua baris).</li>
+<li><b>⇄ Pindah Keterangan</b> (pop-up detail): pindahkan NILAI hari dari satu
+KETERANGAN ke KETERANGAN lain (identitas barang·resto·JENIS·satuan·source data
+sama). Nilai sumber → 0; nilai tujuan = lama + dipindah (tidak ditimpa); baris
+tujuan baru dibuat bila belum ada; TOTAL dihitung ulang. Grup multi-baris bisa
+diproses <b>SEMUA baris sekaligus</b>.</li>
+<li><b>⇄ Pindah Keterangan Massal</b> (tombol di tab ini): transfer
+<b>banyak baris sekaligus berdasarkan SOURCE DATA</b>. Centang satu/beberapa
+SOURCE DATA (mis. WASTE BAHAN + PACKAGING — nilai sebenarnya workbook), atur
+pemetaan <b>KETERANGAN asal → tujuan</b> (bisa berbeda per SOURCE DATA, atau
+satu pemetaan utk semua), filter opsional (JENIS / NAMA BARANG / NAMA RESTO /
+KETERANGAN), pilih hari (<b>semua hari bernilai &gt; 0</b> disarankan, atau
+manual), periksa <b>preview</b> (jumlah baris, baris tujuan baru, transfer
+ambigu, total nilai) → <b>Tampung semua</b> → <b>Proses semua ke file Excel</b>.
+SOURCE DATA tidak pernah bercampur — WASTE BAHAN hanya dipasangkan dgn baris
+WASTE BAHAN; tiap baris Excel dipindah dgn nilai aktualnya sendiri.</li>
+<li>Transfer dgn <b>lebih dari satu baris tujuan</b> yang cocok = <b>ambigu</b> —
+dilewati &amp; dilaporkan (tidak dipilih acak / digabung diam-diam); proses
+baris itu manual lewat pop-up Pindah Keterangan.</li>
+</ul>
 <h3>Filter (funnel di judul kolom tabel)</h3>
 <ul>
 <li>SEMUA kolom tabel punya ikon funnel di ujung kanan judulnya — klik = menu: <b>daftar nilai bercentang</b> (angka = jumlah baris), kotak cari, tombol <b>Urut Naik / Urut Turun</b> (Naik = <b>besar dulu</b>, Turun = kecil dulu), <b>☑ Pilih Semua</b> (lepas filter kolom itu), dan <b>◉ Hanya Ini</b> (centang hanya hasil cari). <b>Klik-ganda nilai = tampilkan hanya nilai itu</b> — tanpa uncek satu per satu.</li>

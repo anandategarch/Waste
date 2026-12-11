@@ -59,6 +59,11 @@ view_anomali.py::_tr_identity_norm
 view_anomali.py::_tr_ket_options
 view_anomali.py::_tr_norm
 view_anomali.py::_tr_total
+view_anomali.py::AllRowsStageDialog
+view_anomali.py::MassTransferDialog
+view_anomali.py::_tr_ket_options_for_sd
+view_anomali.py::_tr_unique_values
+view_anomali.py::build_mass_transfer_plan
 view_update.py::UpdateView
 view_update.py::_fmt_day_edits
 view_update.py::_fmt_num

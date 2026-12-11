@@ -2,6 +2,9 @@
 setlocal EnableExtensions
 chcp 65001 >nul
 cd /d "%~dp0"
+REM v2.24.0 - PINDAH KETERANGAN MASSAL: banyak SOURCE DATA sekaligus
+REM (pemetaan asal-tujuan per SD + filter + semua hari bernilai; staging
+REM massal satu broadcast) + Semua Baris yang Cocok utk koreksi grup.
 REM v2.23.2 - UI CLEANUP: caption meta bergaya "AI slop" dicabut
 REM ([KPI terfilter: X dari Y baris], "Satuan - ... (agregat lintas
 REM satuan, indikatif)", subjudul judul tabel Hari, label hitungan

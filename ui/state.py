@@ -464,7 +464,7 @@ class AppContext(QObject):
         """Tambah satu entry operasi pending ke antrian staging.
 
         entry dict kontrak (dipasang DetailPanel._on_stage_edits /
-        TransferKetDialog — v2.23.0 dua jenis operasi):
+        TransferKetDialog / MassTransferDialog — v2.23.0 dua jenis op):
         **op** (v2.23.0): 'update' (default — kontrak lama, koreksi nilai
         hari) ATAU 'transfer' (Pindah Keterangan — pindah nilai penuh sel
         sumber ke baris KETERANGAN tujuan). Field umum:
@@ -505,6 +505,33 @@ class AppContext(QObject):
         self.update_staged.emit()
         self.updates_changed.emit()
         return idx
+
+    def add_updates_many(self, entries: list[dict]) -> int:
+        """v2.24.0 — tambung BANYAK entry sekaligus (Pindah Keterangan
+        Massal / Semua Baris yang Cocok) — SATU broadcast + tanpa N×
+        rebuild tabel (pola add_followup_many).
+
+        Entri kosong / bukan dict dibuang senyap (defensif — dialog sudah
+        pra-validasi). Return jumlah entry BENAR-BENAR ditambah (0 =
+        tidak ada yang berubah — no-op tanpa broadcast sia-sia)."""
+        add: list[dict] = []
+        for e in entries or []:
+            if not isinstance(e, dict):
+                continue
+            e.setdefault("status", "pending")
+            e.setdefault("error", None)
+            e.setdefault("result", None)
+            e.setdefault(
+                "added_at", datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+            add.append(e)
+        if not add:
+            return 0
+        self.pending_updates.extend(add)
+        # update_staged SEKALI (MainWindow pindah tab sekali — bukan per
+        # entry; add_update lama memancar N kali = N setCurrentWidget).
+        self.update_staged.emit()
+        self.updates_changed.emit()
+        return len(add)
 
     def remove_update(self, idx: int) -> bool:
         """Buang entry staging ber-index. Return True bila dibuang."""

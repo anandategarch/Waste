@@ -154,7 +154,10 @@ def _fmt_transfer_details(entry: dict) -> str:
     """v2.23.0 — kolom 'Detail nilai' entry PINDAH KETERANGAN.
 
     Bentuk: '7: sumber 255 → 0 · tujuan 40 → 295' per hari terpilih
-    (nilai sumber PENUH dipindah; tujuan = lama + dipindah — spec C)."""
+    (nilai sumber PENUH dipindah; tujuan = lama + dipindah — spec C).
+    v2.24.0 — entry massal bisa membawa banyak hari; tampilkan 6 hari
+    pertama + ringkasan sisanya (total hari & nilai) supaya kolom tak
+    memanjang tak terbaca."""
     days = entry.get("days") or {}
     tgt_vals = entry.get("target_vals") or {}
     if not days:
@@ -166,6 +169,14 @@ def _fmt_transfer_details(entry: dict) -> str:
         parts.append(
             f"h{day}: sumber {_fmt_num(src)} → 0 · "
             f"tujuan {_fmt_num(tgt_old)} → {_fmt_num(float(tgt_old) + float(src))}")
+    if len(parts) > 6:
+        rest = parts[6:]
+        rest_val = sum(
+            float(days[d]) for d in days if d not in set(
+                sorted(days, key=lambda x: int(x))[:6]))
+        parts = parts[:6] + [
+            f"… +{len(rest)} hari lagi (total nilai sisa "
+            f"{_fmt_num(rest_val)})"]
     return "; ".join(parts)
 
 
@@ -243,6 +254,36 @@ class UpdateView(QWidget):
         self._lbl_info = WLabel("", ctrl)
         self._lbl_info.setObjectName("hint")
         rl.addWidget(self._lbl_info, 1)
+        # v2.24.0 — tombol PINDAH KETERANGAN MASSAL (spec B): pilih
+        # beberapa SOURCE DATA + pemetaan asal→tujuan + filter + hari →
+        # semua entry ditampung SEKALIGUS ke daftar staging ini (BELUM
+        # ditulis — tetap lewat "Proses semua" = satu transaksi per file).
+        self._btn_mass = QPushButton("⇄ Pindah Keterangan Massal", ctrl)
+        self._btn_mass.setStyleSheet(
+            "QPushButton { background:#0f766e; color:white; font-weight:700; "
+            "border:none; padding:8px 14px; border-radius:5px; }"
+            "QPushButton:hover { background:#115e59; }"
+            "QPushButton:disabled { background:#cbd5e1; color:#94a3b8; }")
+        self._btn_mass.setToolTip(
+            "Pindahkan nilai hari antar KETERANGAN utk BANYAK baris "
+            "sekaligus.\nAlur cepat (v2.24.0):\n"
+            "  1. Pilih SOURCE DATA (centang beberapa — nilai sebenarnya "
+            "workbook).\n"
+            "  2. Pemetaan KETERANGAN asal → tujuan (per SOURCE DATA atau "
+            "sama utk semua).\n"
+            "  3. Filter opsional (JENIS / NAMA BARANG / NAMA RESTO / "
+            "KETERANGAN).\n"
+            "  4. Hari: semua yg bernilai > 0 (default) atau pilih "
+            "manual.\n"
+            "  5. Periksa preview (jumlah baris, tujuan baru, ambigu).\n"
+            "  6. Tampung semua ke daftar ini → klik '💾 Proses semua ke "
+            "file Excel'.\n\n"
+            "Identitas tiap transfer: barang·resto·JENIS·satuan·SOURCE "
+            "DATA sama — hanya KETERANGAN berpindah (nilai sumber → 0, "
+            "tujuan = lama + dipindah). SOURCE DATA tidak pernah "
+            "dicampur.")
+        self._btn_mass.clicked.connect(self._on_mass_transfer)
+        rl.addWidget(self._btn_mass)
         self._btn_remove = QPushButton("🗑 Hapus terpilih", ctrl)
         self._btn_remove.setToolTip(
             "Buang baris terpilih dari daftar staging (BELUM ditulis ke "
@@ -469,6 +510,9 @@ class UpdateView(QWidget):
         self._btn_clear_done.setEnabled(n_done > 0 and not busy)
         self._btn_clear_all.setEnabled(has_rows and not busy)
         self._btn_process.setEnabled(has_pending and not busy)
+        # v2.24.0 — tombol massal beku saat batch jalan (dialog massal
+        # mengubah staging — anti mutasi di tengah proses).
+        self._btn_mass.setEnabled(not busy)
 
     def _rebuild_stage_grid(self, with_transfer: bool) -> None:
         """v2.23.0 — bangun ulang checklist tahapan (8 vs 10 tahap).
@@ -515,6 +559,61 @@ class UpdateView(QWidget):
         """Dipanggil MainWindow saat tab dibuka — refresh staging (mungkin
         baru ditambah dari tab Anomali)."""
         self.refresh()
+
+    # ------------------------------------------------------------
+    # v2.24.0 — Pindah Keterangan Massal (spec B)
+    # ------------------------------------------------------------
+    def _on_mass_transfer(self) -> None:
+        """Buka MassTransferDialog (pilih beberapa SOURCE DATA + pemetaan
+        asal→tujuan + filter + hari → preview) → semua entry ditampung
+        SEKALIGUS ke ctx.pending_updates (BELUM tulis Excel — spec D)."""
+        if self._worker is not None:
+            QMessageBox.information(
+                self, "Proses sedang berjalan",
+                "Proses batch masih berjalan di background.\n"
+                "Tunggu proses selesai sebelum menampung operasi baru.")
+            return
+        from .view_anomali import (
+            MassTransferDialog, _workbook_is_folder_temp)
+        src_path = (self._ctx.summary.get("workbook_path")
+                    if self._ctx.summary else None)
+        if _workbook_is_folder_temp(src_path):
+            QMessageBox.information(
+                self, "Transfer massal tidak tersedia",
+                "File ini adalah file SEMENTERARA hasil gabungan folder "
+                "(mode Proses dari Folder).\n\nTransfer Keterangan harus "
+                "ditulis ke file asli — pilih file REKAP MENTAH via tab "
+                "Pipeline (🧮 Pilih REKAP MENTAH) lalu jalankan ulang.")
+            return
+        if self._ctx.df is None:
+            QMessageBox.information(
+                self, "Belum ada data",
+                "Belum ada dataset dimuat.\nJalankan pipeline dulu (tab "
+                "Pipeline → 🧮 Pilih REKAP MENTAH → Mulai) supaya "
+                "SOURCE DATA dan KETERANGAN tersedia.")
+            return
+        dlg = MassTransferDialog(self._ctx, parent=self)
+        dlg.exec()
+        entries = list(getattr(dlg, "entries", None) or [])
+        dlg.deleteLater()
+        if not entries:
+            self._ctx.set_status(
+                "Pindah Keterangan Massal dibatalkan / tidak ada operasi.",
+                "info")
+            return
+        n = self._ctx.add_updates_many(entries)
+        n_days = sum(len(e.get("days") or {}) for e in entries)
+        n_new = sum(1 for e in entries if e.get("target_row") is None)
+        self._ctx.set_status(
+            f"Pindah Keterangan Massal: {n} operasi transfer ({n_days} "
+            f"hari nilai, {n_new} baris tujuan baru) ditampung. Klik "
+            f"'Proses semua ke file Excel' utk menulis (satu transaksi "
+            f"per file).", "info")
+        self._ctx.log(
+            f"[transfer-massal] STAGE: {n} operasi transfer dari "
+            f"{len({e.get('source_data', '') for e in entries})} SOURCE "
+            f"DATA ({n_days} hari nilai, {n_new} baris tujuan baru) — "
+            f"total staging {self._ctx.pending_count()}.")
 
     # ------------------------------------------------------------
     # Helper tabel
@@ -672,6 +771,7 @@ class UpdateView(QWidget):
         self._running = True
         self._btn_process.setEnabled(False)
         self._btn_process.setText("⏳ Memproses…")
+        self._btn_mass.setEnabled(False)
         self._btn_remove.setEnabled(False)
         self._btn_clear_done.setEnabled(False)
         self._btn_clear_all.setEnabled(False)
@@ -843,6 +943,7 @@ class UpdateView(QWidget):
                                      or any(e.get("status") == "failed"
                                             for e in self._ctx.pending_updates))
         self._btn_remove.setEnabled(len(self._ctx.pending_updates) > 0)
+        self._btn_mass.setEnabled(True)
         self._btn_clear_done.setEnabled(
             any(e.get("status") == "done" for e in self._ctx.pending_updates))
         self._btn_clear_all.setEnabled(len(self._ctx.pending_updates) > 0)

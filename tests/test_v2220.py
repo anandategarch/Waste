@@ -888,7 +888,9 @@ class TestGroupConsistency:
 
         def fake_getitem(parent, title, label, items, cur, editable):
             captured["items"] = list(items)
-            return items[1], True  # pilih baris kedua (#12)
+            return items[2], True  # pilih baris kedua (#12) — index 2
+            # (v2.24.0: item 0 = opsi massal 'SEMUA N BARIS', item 1 =
+            # baris pertama #10, item 2 = #12, item 3 = #15).
 
         monkeypatch.setattr(QInputDialog, "getItem", fake_getitem)
         _suppress_msgbox(monkeypatch)
@@ -901,10 +903,12 @@ class TestGroupConsistency:
             panel._on_stage_edits()
             assert ctx.pending_count() == 1
             items = captured["items"]
-            assert len(items) == 3
-            assert "h5=40" in items[0], items
-            assert "h5=35" in items[1], items
-            assert "h5=25" in items[2], items
+            # v2.24.0 — opsi massal 'SEMUA N BARIS' di depan + N baris.
+            assert len(items) == 4, items
+            assert "SEMUA 3 BARIS" in items[0], items
+            assert "h5=40" in items[1], items
+            assert "h5=35" in items[2], items
+            assert "h5=25" in items[3], items
         finally:
             panel.deleteLater()
 
@@ -918,7 +922,9 @@ class TestGroupConsistency:
         from ui.state import AppContext
         monkeypatch.setattr(
             QInputDialog, "getItem",
-            lambda *a, **kw: (a[3][1], True))  # items index → #12
+            lambda *a, **kw: (a[3][2], True))  # items index 2 → #12
+            # (v2.24.0: item 0 = opsi massal 'SEMUA N BARIS' — baris
+            # pertama kini di index 1, kedua di index 2).
         _suppress_msgbox(monkeypatch)
         src_path = str(tmp_path / "REKAP MENTAH_TEGAR.xlsx")
         ctx = AppContext({})
