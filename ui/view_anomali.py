@@ -4499,8 +4499,49 @@ class MassTransferDialog(QDialog):
                       if not self._map_valid_for(sd)]
         return len(sds) - len(incomplete), len(sds), incomplete
 
+    def _map_row_for(self, sd: str) -> int | None:
+        """v2.25.1 (P1-A) — index baris tabel pemetaan utk SOURCE DATA
+        ini (None bila SD tak punya baris — mis. tak terpilih)."""
+        for i in range(self._map_table.rowCount()):
+            it = self._map_table.item(i, 0)
+            if it is not None and it.text() == sd:
+                return i
+        return None
+
+    def _widget_map_for(self, sd: str) -> tuple[str, str] | None:
+        """v2.25.1 (P1-A) — (asal, tujuan) dari pilihan AKTUAL widget
+        baris tabel utk SD ini; None bila baris/widget tak ada ATAU
+        pilihan tak lengkap/tak valid (placeholder, asal==tujuan).
+        Widget = SATU-SATUNYA sumber kebenaran pemetaan."""
+        i = self._map_row_for(sd)
+        if i is None:
+            return None
+        asal_cb = self._map_table.cellWidget(i, 1)
+        tujuan_cb = self._map_table.cellWidget(i, 2)
+        if asal_cb is None or tujuan_cb is None:
+            return None
+        asal = asal_cb.currentText().strip()
+        tujuan = tujuan_cb.currentText().strip()
+        if (asal and tujuan
+                and asal_cb.currentData() != _PH_DATA
+                and tujuan_cb.currentData() != _PH_DATA
+                and _tr_norm(asal) != _tr_norm(tujuan)):
+            return asal, tujuan
+        return None
+
     def _map_valid_for(self, sd: str) -> bool:
-        """Pemetaan SD lengkap & valid (asal≠tujuan, keduanya eksplisit)."""
+        """Pemetaan SD lengkap & valid (asal≠tujuan, keduanya eksplisit).
+
+        v2.25.1 (P1-A — fix stale mapping): bila SD punya baris di tabel
+        pemetaan, pilihan AKTUAL widget = satu-satunya kebenaran —
+        pemetaan lama di _map_state TIDAK lagi dipercaya sendirian
+        (bug: asal diganti → tujuan kembali placeholder, tapi _map_state
+        masih menyimpan pemetaan lama 'valid' → UI & data internal
+        bisa berbeda)."""
+        if self._map_row_for(sd) is not None:
+            return self._widget_map_for(sd) is not None
+        # SD tanpa baris tabel (mis. sedang tak terpilih) — jalur lama
+        # utk state yang tak direpresentasikan widget mana pun.
         v = (getattr(self, "_map_state", None) or {}).get(sd)
         return bool(v) and bool(v[0]) and bool(v[1]) \
             and _tr_norm(v[0]) != _tr_norm(v[1])
@@ -4586,23 +4627,47 @@ class MassTransferDialog(QDialog):
             tujuan_cb.setProperty("sd", sd)
             self._map_table.setCellWidget(i, 1, asal_cb)
             self._map_table.setCellWidget(i, 2, tujuan_cb)
-            self._store_map(sd, asal_cb.currentText(), tujuan_cb.currentText())
+            # v2.25.1 (P1-A): sinkronkan state dgn pilihan AKTUAL widget
+            # baris baru — pemetaan lama yg tak bisa direpresentasikan
+            # baris ini (asal/tujuan tak tersedia lagi) DIHAPUS.
+            self._store_map(sd, asal_cb.currentText(),
+                            tujuan_cb.currentText())
         self._sync_same_combos()
 
-    def _store_map(self, sd: str, asal: str, tujuan: str) -> None:
+    def _store_map(self, sd: str, asal: str, tujuan: str) -> bool:
+        """v2.25.1 (P1-A — fix stale mapping): simpan pemetaan HANYA bila
+        pilihan aktual valid (keduanya bukan placeholder, asal≠tujuan);
+        SELAIN ITU pemetaan lama utk SD ini DIHAPUS dari _map_state
+        (pop) — pemetaan basi tak boleh tertinggal & terpakai staging
+        saat dropdown sudah tak lagi mewakilinya."""
         if getattr(self, "_map_state", None) is None:
             self._map_state = {}
-        if asal and tujuan and asal != _PH_KET_ASAL \
-                and tujuan != _PH_KET_TUJUAN \
-                and _tr_norm(asal) != _tr_norm(tujuan):
+        if (asal and tujuan and asal != _PH_KET_ASAL
+                and tujuan != _PH_KET_TUJUAN
+                and _tr_norm(asal) != _tr_norm(tujuan)):
             self._map_state[sd] = (asal, tujuan)
+            return True
+        self._map_state.pop(sd, None)
+        return False
 
     def _on_map_combo_changed(self, *_a) -> None:
-        """Combo pemetaan di tabel berubah → simpan; bila ASAL berganti
-        sehingga tujuan lama tak valid, isi ulang opsi TUJUAN combo itu
-        SAJA (pilihan asal user DIPERTAHANKAN — jangan rebuild tabel:
-        rebuild memakai state lama & membuang asal baru). Placeholder
-        tujuan TIDAK diisi otomatis (P1-2 — tanpa pemetaan default)."""
+        """Combo pemetaan di tabel berubah → SINKRONKAN _map_state dgn
+        pilihan AKTUAL widget (v2.25.1 P1-A): pilihan lengkap & valid →
+        simpan; placeholder asal/tujuan atau asal==tujuan → HAPUS
+        pemetaan lama (bug stale mapping: 'Handling → Over Stock'
+        tertinggal padahal dropdown kini 'Over Stock → placeholder').
+
+        HANYA perubahan combo ASAL (dikenali via self.sender()) yang
+        memicu isi-ulang opsi TUJUAN baris itu: pilihan asal user
+        DIPERTAHANKAN (jangan rebuild tabel — rebuild memakai state lama
+        & membuang asal baru). Tujuan lama yg masih valid utk asal baru
+        DIPERTAHANKAN (P1-A.D); tujuan lama == asal baru / tak tersedia
+        → kembali ke placeholder (tak pernah auto-pilih kategori
+        pertama). Perubahan combo TUJUAN TIDAK refill — user memilih
+        placeholder tujuan adalah keputusan yg harus dihormati
+        (pemetaan dihapus, tidak dikembalikan otomatis). Anti
+        rekursi: refill memakai blockSignals."""
+        sender = self.sender()
         changed = False
         for i in range(self._map_table.rowCount()):
             sd_item = self._map_table.item(i, 0)
@@ -4612,14 +4677,14 @@ class MassTransferDialog(QDialog):
                 continue
             sd = sd_item.text()
             asal = asal_cb.currentText().strip()
-            tujuan = tujuan_cb.currentText().strip()
-            if not asal or asal_cb.currentData() == _PH_DATA:
-                continue  # asal masih placeholder — pemetaan belum lengkap
-            if (not tujuan or tujuan_cb.currentData() == _PH_DATA
-                    or _tr_norm(tujuan) == _tr_norm(asal)):
+            if sender is asal_cb:
+                # ASAL baris ini berganti → sesuaikan opsi tujuan utk
+                # asal baru (asal placeholder → seluruh opsi). Tujuan
+                # lama valid utk asal baru dipertahankan; selain itu
+                # kembali ke placeholder.
                 self._refill_tujuan_cb(tujuan_cb, sd, asal)
-                tujuan = tujuan_cb.currentText().strip()
-            self._store_map(sd, asal, tujuan)
+            # simpan bila pilihan aktual valid; HAPUS bila tidak (pop).
+            self._store_map(sd, asal, tujuan_cb.currentText().strip())
             changed = True
         if changed:
             self._sync_same_combos()
@@ -4631,7 +4696,11 @@ class MassTransferDialog(QDialog):
         """Isi ulang opsi combo TUJUAN utk satu baris tabel (kecuali
         asal baru; placeholder tetap di depan & TIDAK terpilih otomatis
         — P1-2): kategori di SD itu dulu, lalu kategori lain global
-        (target belum ada = baris tujuan baru). Anti signal-storm."""
+        (target belum ada = baris tujuan baru). Anti signal-storm.
+
+        v2.25.1 (P1-A.D): pilihan tujuan lama DIPERTAHANKAN bila masih
+        valid & tersedia utk asal baru — hanya kembali ke placeholder
+        bila tujuan lama == asal baru atau tak tersedia."""
         opts = _tr_ket_options_for_sd(self._ctx.df, _tr_norm(sd),
                                       _tr_norm(asal))
         seen = {_tr_norm(v) for v in opts}
@@ -4639,10 +4708,16 @@ class MassTransferDialog(QDialog):
             if _tr_norm(v) not in seen and _tr_norm(v) != _tr_norm(asal):
                 opts.append(v)
                 seen.add(_tr_norm(v))
+        keep = tujuan_cb.currentText().strip()
         tujuan_cb.blockSignals(True)
         tujuan_cb.clear()
         tujuan_cb.addItem(_PH_KET_TUJUAN, _PH_DATA)
         tujuan_cb.addItems(opts)
+        if keep and keep != _PH_KET_TUJUAN:
+            idx = next((j for j, v in enumerate(opts)
+                        if _tr_norm(v) == _tr_norm(keep)), -1)
+            if idx >= 0:
+                tujuan_cb.setCurrentIndex(idx + 1)  # +1: placeholder idx 0
         tujuan_cb.blockSignals(False)
 
     def _on_same_toggled(self, on: bool) -> None:
@@ -4663,6 +4738,10 @@ class MassTransferDialog(QDialog):
             self._same_tujuan.blockSignals(False)
             self._apply_same_map()
         self._map_table.setEnabled(not on)
+        # v2.25.1 (P1-A.E): combo sama-mapping sinkron dgn pemetaan
+        # per-SD yg ada (semua sama → tampil; tidak semua sama /
+        # placeholder → combo sama-mapping jujur tak menyarankan apapun).
+        self._sync_same_combos()
         self._update_map_status()
         self._schedule_recompute()
 
@@ -4787,16 +4866,50 @@ class MassTransferDialog(QDialog):
                 "Mode Aman: satu transfer gagal validasi saat penulisan "
                 "→ SELURUH transaksi file itu dibatalkan (termasuk "
                 "koreksi nilai lain di file yg sama) — tidak ada "
-                "setengah-transaksi.")
+                "setengah-transaksi.\nv2.25.1: transfer AMBIGU di preview "
+                "→ tombol Tampung NONAKTIF sampai semua ambigu "
+                "selesai (tidak ada entry yg ditampung sebagian tanpa "
+                "disadari).")
         else:
             self._lbl_mode.setText(
                 "Mode Parsial: transfer valid tetap ditulis; yang gagal "
                 "dilaporkan jujur per baris & tetap di staging utk "
-                "dicoba ulang.")
+                "dicoba ulang. Transfer ambigu tetap DILEWATI (tidak "
+                "pernah dipilih acak) — hanya transfer VALID yg "
+                "ditampung.")
+        # v2.25.1 (P1-B): ganti mode → evaluasi ulang status tombol
+        # Tampung SEKARANG (Mode Aman + ambigu = blokir; Parsial = boleh).
+        self._refresh_ok_button()
         self._schedule_recompute()  # konfirmasi & label ikut mode
 
     def _atomic_mode(self) -> bool:
         return self._rb_aman.isChecked()
+
+    def _ambigu_block_active(self) -> bool:
+        """v2.25.1 (P1-B): Mode Aman + preview TERKINI masih memuat
+        transfer ambigu → staging DIBLOKIR total (tidak boleh ada entry
+        yg ditampung — user tak boleh tak sadar sebagian baris pilihannya
+        tak ikut ditampung). Selalu membaca plan TERKINI (bukan jumlah
+        ambigu dr preview lama)."""
+        if not self._atomic_mode():
+            return False
+        plan = self._plan
+        if not plan:
+            return False
+        try:
+            return int((plan.get("stats") or {}).get("n_ambiguous", 0)) > 0
+        except (TypeError, ValueError):
+            return False
+
+    def _refresh_ok_button(self) -> None:
+        """v2.25.1 (P1-B): status tombol Tampung = perlu rencana + entry
+        + pemetaan lengkap + (Mode Aman) NOL transfer ambigu."""
+        plan = self._plan
+        enabled = bool(plan and plan.get("entries")) \
+            and self._mappings_complete()
+        if enabled and self._ambigu_block_active():
+            enabled = False
+        self._btn_ok.setEnabled(enabled)
 
     # ------------------------------------------------------------ recompute
     def _schedule_recompute(self, *_a) -> None:
@@ -4804,16 +4917,20 @@ class MassTransferDialog(QDialog):
             self._timer.start()
 
     def _current_mappings(self) -> list[dict]:
-        sds = self._selected_sds()
+        """v2.25.1 (P1-A): pemetaan dibaca dari pilihan AKTUAL widget
+        tabel (sumber kebenaran) — pemetaan lama di _map_state yg tak
+        lagi sesuai dropdown TIDAK dikirim (anti stale mapping ke
+        staging/preview)."""
         maps = []
-        for sd in sds:
-            v = (getattr(self, "_map_state", {}) or {}).get(sd)
-            if v:
-                maps.append({
-                    "source_data": sd,
-                    "ket_asal": v[0],
-                    "ket_tujuan": v[1],
-                })
+        for sd in self._selected_sds():
+            pair = self._widget_map_for(sd)
+            if pair is None:
+                continue
+            maps.append({
+                "source_data": sd,
+                "ket_asal": pair[0],
+                "ket_tujuan": pair[1],
+            })
         return maps
 
     def _current_filters(self) -> dict:
@@ -4992,6 +5109,17 @@ class MassTransferDialog(QDialog):
                 f"⚠ {n_amb} transfer AMBIGU (>1 baris tujuan cocok "
                 f"identitas) — DILEWATI: proses baris itu manual lewat "
                 f"pop-up Pindah Keterangan. Tidak pernah dipilih acak.")
+            if self._atomic_mode():
+                # v2.25.1 (P1-B): Mode Aman + ambigu = staging diblokir
+                # total — tampilkan jumlah + alasan + instruksi.
+                lines.append(
+                    f"⛔ MODE AMAN: tombol Tampung NONAKTIF — {n_amb} "
+                    f"transfer ambigu belum selesai. Tidak ada operasi "
+                    f"yg ditampung selama ambigu tersisa. Selesaikan "
+                    f"baris ambigu lewat pemilihan baris tujuan manual "
+                    f"(pop-up Pindah Keterangan) atau perbaiki cakupan "
+                    f"pemilihan, lalu buat preview ulang. Mode Parsial "
+                    f"tetap dapat menampung transfer valid saja.")
         if n_skip:
             lines.append(
                 f"{n_skip} baris DILEWATI (lihat tabel & rincian — alasan "
@@ -5129,7 +5257,10 @@ class MassTransferDialog(QDialog):
             self._lbl_pf.setText(
                 f"Menampilkan {shown} baris · total operasi rencana "
                 f"{total_ops}.")
-        self._btn_ok.setEnabled(bool(entries))
+        # v2.25.1 (P1-B): Mode Aman + transfer ambigu → tombol Tampung
+        # NONAKTIF (tidak ada entry ditampung sebagian tanpa disadari);
+        # Mode Parsial tetap boleh menampung transfer valid saja.
+        self._refresh_ok_button()
         self._btn_export.setEnabled(total_ops > 0)
         self._btn_export.setToolTip(
             "Ekspor SELURUH %d baris rencana (Siap + Ambigu + Dilewati, "
@@ -5279,14 +5410,44 @@ class MassTransferDialog(QDialog):
                 "Seluruh SOURCE DATA terpilih harus memiliki pemetaan "
                 "asal & tujuan yang valid sebelum menampung.")
             return
+        # v2.25.1 (P1-B): MODE AMAN + transfer ambigu → TIDAK ADA entry
+        # boleh ditampung (defensif — tombol sudah nonaktif; jaga bahwa
+        # sebagian baris pilihan user tak diam-diam tak ikut ditampung).
+        if self._ambigu_block_active():
+            st_bl = plan.get("stats") or {}
+            n_amb_bl = int(st_bl.get("n_ambiguous", 0) or 0)
+            QMessageBox.warning(
+                self, "MODE AMAN TIDAK DAPAT MELANJUTKAN",
+                "MODE AMAN TIDAK DAPAT MELANJUTKAN.\n\n"
+                f"Ditemukan {n_amb_bl} transfer ambigu dari "
+                f"{st_bl.get('n_transfers', 0)} rencana.\n"
+                "Tidak ada operasi yang ditampung. Selesaikan baris "
+                "ambigu terlebih dahulu melalui pemilihan baris tujuan "
+                "secara manual (pop-up Pindah Keterangan) atau perbaiki "
+                "cakupan pemilihan, kemudian buat preview kembali.\n\n"
+                "Mode Parsial tetap dapat menampung transfer valid "
+                "saja.")
+            return
         st = plan["stats"]
         n_amb = st["n_ambiguous"]
         n_skip = len(plan.get("skipped") or [])
-        amb_txt = (f"\n⚠ {n_amb} transfer ambigu DILEWATI (proses manual "
-                   f"lewat pop-up Pindah Keterangan).\n" if n_amb else "")
+        atomic = self._atomic_mode()
+        if atomic:
+            # P1-B: saat sampai sini dgn Mode Aman berarti n_amb == 0.
+            amb_txt = ""
+        else:
+            # v2.25.1 (P1-B): Mode Parsial + ambigu → PEMBERITAHUAN
+            # EKSPLISIT: hanya transfer VALID yg masuk staging; baris
+            # ambigu tetap terlihat di preview & terekspor lengkap.
+            amb_txt = (
+                f"\n⚠ {n_amb} transfer ambigu TIDAK ikut diproses "
+                f"(dilewati — selesaikan manual lewat pop-up Pindah "
+                f"Keterangan; tetap tampil di preview & diekspor "
+                f"lengkap).\nHANYA {st['n_transfers']} transfer VALID "
+                f"yg ditampung — BUKAN seluruh baris terpilih.\n"
+                if n_amb else "")
         skip_txt = (f"  Dilewati     : {n_skip} (alasan per baris di "
                     f"tabel/ekspor)\n" if n_skip else "")
-        atomic = self._atomic_mode()
         mode_txt = (
             "🛡 MODE AMAN — satu transfer gagal validasi saat penulisan → "
             "SELURUH transaksi file itu DIBATALKAN (koreksi nilai lain di "

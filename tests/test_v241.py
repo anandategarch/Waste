@@ -299,8 +299,8 @@ class TestVersi241:
         from waste_anomaly import __version__
         cfg = json.loads((REPO / "waste_anomaly" / "config.json").read_text(
             encoding="utf-8"))
-        assert APP_VERSION == __version__ == cfg.get("version") == "2.25.0"
+        assert APP_VERSION == __version__ == cfg.get("version") == "2.25.1"
         bat = (REPO / "MULAI.bat").read_text(encoding="utf-8")
-        assert "v2.25.0" in bat
+        assert "v2.25.1" in bat
         readme = (REPO / "README.md").read_text(encoding="utf-8")
-        assert "**v2.25.0**" in readme
+        assert "**v2.25.1**" in readme

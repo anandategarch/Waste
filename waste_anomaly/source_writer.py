@@ -2237,14 +2237,22 @@ def write_update_ops(
             if name not in ident_cols:
                 missing_cols.append(name)
         if missing_cols:
-            _atomic_guard("validasi kolom identitas sheet")
+            # v2.25.1 (P1-C — fix urutan atomic guard): catat kegagalan
+            # per-entry + tandai invalid DULU, baru jalankan guard —
+            # sebelumnya guard dipanggil SEBELUM kegagalan tercatat, jadi
+            # Mode Aman lolos & day_updates di file sama tetap ditulis
+            # (partial write). Sekarang: atomic=True → guard melihat
+            # kegagalan & RAISE → SELURUH transaksi file dibatalkan
+            # SEBELUM file tersentuh (day_updates ikut batal).
             for s in specs:
                 _terr(s["entry_ref"],
                       f"Sheet '{sheet_name}' tak punya kolom identitas "
                       f"transfer ({', '.join(missing_cols)}) — transfer "
                       f"KETERANGAN tidak bisa dijalankan di workbook ini.",
                       src_row=s["src_row"])
-            specs = []
+                s["invalid"] = True
+            specs = [s for s in specs if not s.get("invalid")]
+            _atomic_guard("validasi kolom identitas sheet")
             if not merged:
                 _batch_emit(progress_callback, "FAILED",
                             f"Semua transfer gagal: kolom identitas tak ada "
