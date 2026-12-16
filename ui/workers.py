@@ -643,13 +643,20 @@ class BatchUpdateWorker(QThread):
                 group_updates[canon] = keep
 
         # ---- 4) Hitung agregat global (base/total utk payload) ----
+        # v2.25.0 — MODE AMAN: entry transfer massal dgn e["atomic"]
+        # (dari MassTransferDialog Mode Aman) membuat TRANSAKSI FILE ini
+        # atomic — satu transfer gagal validasi → SELURUH transaksi file
+        # dibatalkan (write_update_ops raise pra-tulis; tidak ada
+        # setengah-transaksi, koreksi nilai lain di file ikut batal).
         per_file: list[tuple[str, list[tuple[int, dict]]]] = list(
             group_updates.items())
         merged_cache: dict[str, dict[int, dict[str, float]]] = {}
         transfers_cache: dict[str, list[dict]] = {}
+        atomic_cache: dict[str, bool] = {}
         for canon, members in per_file:
             merged: dict[int, dict[str, float]] = {}
             transfers: list[dict] = []
+            file_atomic = False
             for i, e in members:
                 row = int(e["src_rows"][0])
                 if str(e.get("op") or "update").lower() == "transfer":
@@ -664,12 +671,15 @@ class BatchUpdateWorker(QThread):
                         "target_vals": e.get("target_vals") or None,
                         "entry_ref": i,
                     })
+                    if e.get("atomic"):
+                        file_atomic = True
                 else:
                     for day, val in (e["day_edits"] or {}).items():
                         v = 0.0 if val is None else float(val)
                         merged.setdefault(row, {})[str(day)] = v
             merged_cache[canon] = merged
             transfers_cache[canon] = transfers
+            atomic_cache[canon] = file_atomic
         total_files = len(per_file)
         total_rows_all = sum(
             len(m) for m in merged_cache.values()) + sum(
@@ -713,11 +723,14 @@ class BatchUpdateWorker(QThread):
                 if transfers:
                     # v2.23.0 — file dgn TRANSFER (murni atau campuran dgn
                     # koreksi nilai): SATU transaksi via engine umum.
+                    # v2.25.0 — atomic (MODE AMAN) bila ada entry transfer
+                    # massal yg menandai atomic (dialog Mode Aman).
                     result = write_update_ops(
                         canon, day_updates=updates, transfers=transfers,
                         progress_callback=self._emit_stage,
                         cancel_check=lambda: self._cancel,
-                        logger=None, backup=False, file_context=fctx)
+                        logger=None, backup=False, file_context=fctx,
+                        atomic=atomic_cache.get(canon, False))
                 else:
                     # Jalur nilai murni — engine v2.22.0 (kontrak lama).
                     result = write_day_edits_batch(
@@ -794,6 +807,7 @@ class BatchUpdateWorker(QThread):
                     "transfers_ok": result.get("transfers_ok", 0),
                     "transfers_failed": n_tr_failed,
                     "rows_created": result.get("rows_created", 0),
+                    "atomic": atomic_cache.get(canon, False),
                 })
             except SourceWriteCancelled:
                 cancelled = True

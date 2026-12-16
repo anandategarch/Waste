@@ -735,6 +735,17 @@ class UpdateView(QWidget):
             f"\n  Transfer Keterangan: {n_tr} "
             f"({n_new_row} akan MEMBUAT BARIS TUJUAN BARU di akhir sheet)\n"
             if n_tr else "")
+        # v2.25.0 — MODE AMAN: entry transfer massal bertanda atomic →
+        # transaksi file itu all-or-nothing (jelaskan SEBELUM proses
+        # supaya user tahu koreksi nilai lain di file sama ikut batal).
+        n_atomic = sum(1 for e in proc_entries
+                       if _entry_op(e) == "transfer" and e.get("atomic"))
+        atomic_txt = (
+            f"\n  🛡 Mode Aman aktif utk {n_atomic} transfer massal: bila "
+            f"SATU transfer\n  di file yg sama gagal validasi saat "
+            f"penulisan, SELURUH transaksi file itu\n  (termasuk koreksi "
+            f"nilai lain) DIBATALKAN — tidak ada yang ditulis.\n"
+            if n_atomic else "")
         confirm = QMessageBox(self)
         confirm.setIcon(QMessageBox.Icon.Question)
         confirm.setWindowTitle("Konfirmasi Proses Batch")
@@ -743,7 +754,7 @@ class UpdateView(QWidget):
             f"  File: {', '.join(files)}\n"
             f"  Total entry: {len(entries)} (pending {n_pending} + "
             f"retry failed {n_fail})\n"
-            f"  Update nilai: {n_upd}{tr_txt}{multi_txt}\n"
+            f"  Update nilai: {n_upd}{tr_txt}{atomic_txt}{multi_txt}\n"
             f"\nSatu transaksi per file: validasi semua → tulis 1× → ganti "
             f"atomik 1× →\nverifikasi penuh. TOTAL per baris dihitung "
             f"ulang = sum hari 1-31.\nTransfer: nilai sumber jadi 0, nilai "
@@ -1034,7 +1045,11 @@ class UpdateView(QWidget):
                                or fr.get("rows_created", 0)) else ""))
                 else:
                     err = str(fr.get("error", "")).split("\n")[0][:120]
-                    lines.append(f"  {mark} {fr.get('file', '')}: GAGAL — {err}")
+                    tag = (" · MODE AMAN — seluruh transaksi file ini "
+                           "dibatalkan utuh (file tak diubah)"
+                           if fr.get("atomic") else "")
+                    lines.append(f"  {mark} {fr.get('file', '')}: "
+                                  f"GAGAL — {err}{tag}")
             self._lbl_result.setText("\n".join(lines))
             self._lbl_result.show()
             for ln in lines:

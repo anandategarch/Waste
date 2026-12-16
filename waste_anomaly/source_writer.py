@@ -1731,6 +1731,7 @@ def write_update_ops(
     config: dict | None = None,
     backup: bool = False,
     file_context: dict | None = None,
+    atomic: bool = False,
 ) -> dict[str, Any]:
     """v2.23.0 — Tulis BATCH operasi ke SATU file sumber — satu transaksi.
 
@@ -1789,6 +1790,15 @@ def write_update_ops(
     tetap memakai kontrak v2.22.0 (raise = seluruh file dibatalkan;
     worker pra-validasi konflik hari di muka).
 
+    v2.25.0 — ATOMIC (MODE AMAN): atomic=True mengubah semantik transaksi
+    file ini: SATU transfer pun gagal validasi/resolusi (target ambigu,
+    identitas tak cocok, nilai sumber/tujuan berubah sejak staging,
+    konflik operasi, baris hilang) → RAISE SourceWriteError SEBELUM file
+    tersentuh — SELURUH transaksi file dibatalkan (termasuk day_updates &
+    transfer valid lain di file yg sama; tidak ada setengah-transaksi).
+    Default atomic=False = MODE PARSIAL (perilaku lama: transfer valid
+    tetap ditulis, entry invalid gagal jujur per-entry).
+
     Progress: fase transfer RESOLVING_SOURCE_ROWS / RESOLVING_TARGET_ROWS
     HANYA dipancar bila transfers ada (batch nilai murni = urutan 9 fase
     v2.22.0 — kontrak test lama). Pembatalan hanya di checkpoint aman.
@@ -1811,6 +1821,28 @@ def write_update_ops(
     fctx.setdefault("current_file", src.name)
     day_updates = list(day_updates or [])
     raw_transfers = list(transfers or [])
+
+    # v2.25.0 — MODE AMAN (atomic=True): kegagalan transfer DIKUMPULKAN;
+    # di checkpoint pra-tulis, kegagalan ≥1 → RAISE → seluruh transaksi
+    # file dibatalkan (tak ada setengah-transaksi; day_updates di file
+    # yg sama juga tidak dikomit).
+    atomic_failures: list[str] = []
+
+    def _atomic_guard(where: str) -> None:
+        """Checkpoint MODE AMAN — raise SEBELUM file tersentuh bila ada
+        kegagalan transfer terkumpul (file asli dijamin utuh)."""
+        if not atomic or not atomic_failures:
+            return
+        n = len(atomic_failures)
+        head = "\n  • ".join(atomic_failures[:8])
+        more = f"\n  • … (+{n - 8} kegagalan lain)" if n > 8 else ""
+        raise SourceWriteError(
+            f"MODE AMAN ({where}): {n} transfer gagal validasi — transaksi "
+            f"file '{src.name}' DIBATALKAN SELURUHNYA (tidak ada sel yg "
+            f"ditulis; koreksi nilai lain di file ini juga tidak "
+            f"dikomit).\n  • {head}{more}\nFile TIDAK diubah — perbaiki "
+            f"sumber kegagalan lalu ulangi, atau jalankan ulang dgn "
+            f"MODE PARSIAL utk menyimpan transfer valid saja.")
 
     # ---- FASE 1: VALIDATING (file asli BELUM disentuh) ----
     if not src.exists():
@@ -1886,6 +1918,14 @@ def write_update_ops(
             "target_after": None,
             **extra,
         })
+        if atomic:
+            # v2.25.0 MODE AMAN — kumpulkan utk dibatalkan serentak di
+            # checkpoint pra-tulis (bukan partial-write). Pesan lengkap
+            # (alasan + baris) ikut tercetak saat pembatalan.
+            loc = extra.get("src_row")
+            where = f"transfer #{ref} (baris #{loc})" if loc is not None \
+                else f"transfer #{ref}"
+            atomic_failures.append(f"{where}: {msg}")
 
     for t_i, t in enumerate(raw_transfers):
         ref = t.get("entry_ref", t_i)
@@ -2014,6 +2054,7 @@ def write_update_ops(
             "invalid": False,
         })
     specs = [s for s in specs if not s.get("invalid")]
+    _atomic_guard("validasi input")
     n_updates = len(day_updates)
     n_transfers = len(raw_transfers)
     total_rows = len(merged) + len(specs)
@@ -2184,6 +2225,7 @@ def write_update_ops(
                 s["invalid"] = True
         specs = [s for s in specs if not s.get("invalid")]
     _cancel_checkpoint(cancel_check, "setelah resolve sheet")
+    _atomic_guard("validasi kolom sheet")
 
     # Kolom transfer wajib — bila tak lengkap, SEMUA transfer gagal
     # per-entry (file tetap bisa menerima day_updates).
@@ -2195,6 +2237,7 @@ def write_update_ops(
             if name not in ident_cols:
                 missing_cols.append(name)
         if missing_cols:
+            _atomic_guard("validasi kolom identitas sheet")
             for s in specs:
                 _terr(s["entry_ref"],
                       f"Sheet '{sheet_name}' tak punya kolom identitas "
@@ -2276,6 +2319,7 @@ def write_update_ops(
                 d: _safe_float(cells.get(f"{day_letters[d]}{r}")) or 0.0
                 for d in s["days"]}
         specs = [s for s in specs if not s.get("invalid")]
+        _atomic_guard("resolusi baris sumber")
         _batch_emit(progress_callback, "RESOLVING_SOURCE_ROWS",
                     f"{len(specs)} baris sumber valid (dari "
                     f"{len(raw_transfers)} transfer).", fctx, sub=1.0)
@@ -2436,8 +2480,12 @@ def write_update_ops(
                     f"baris tujuan existing + {len(new_row_specs)} baris "
                     f"baru akan dibuat.", fctx, sub=1.0)
         _cancel_checkpoint(cancel_check, "setelah resolve baris tujuan")
+        # v2.25.0 — checkpoint MODE AMAN TERAKHIR pra-tulis: campuran
+        # valid+gagal pun dibatalkan serentak (bukan ditulis parsial).
+        _atomic_guard("resolusi baris tujuan (pra-tulis)")
 
     if not specs and not merged:
+        _atomic_guard("resolusi baris tujuan")
         # Semua transfer invalid di tahap resolusi — file tak tersentuh.
         _batch_emit(progress_callback, "FAILED",
                     f"Semua transfer gagal resolusi baris — file TIDAK "
