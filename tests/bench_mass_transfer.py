@@ -113,8 +113,21 @@ def test_bench_render_preview_cap_300(tmp_path):
     dlg = MassTransferDialog(ctx, parent=None)
     try:
         dlg._set_all_sd(True)
-        dlg._map_state["WASTE BAHAN"] = ("Handling", "Over Stock")
-        dlg._map_state["PACKAGING"] = ("Handling", "Over Stock")
+        # v2.25.1 (P1-A): pilihan aktual WIDGET = sumber kebenaran —
+        # pemetaan di-set lewat combo baris tabel (jalur user nyata),
+        # BUKAN menulis _map_state langsung (state tanpa widget kini
+        # diabaikan oleh _mappings_complete/_current_mappings).
+        # Asal = kategori pertama yg muncul di SD itu (opsi combo nyata);
+        # tujuan = kategori lain pertama yg valid utk asal itu.
+        for i in range(dlg._map_table.rowCount()):
+            asal_cb = dlg._map_table.cellWidget(i, 1)
+            tujuan_cb = dlg._map_table.cellWidget(i, 2)
+            asal = asal_cb.itemText(1)  # non-placeholder pertama
+            asal_cb.setCurrentText(asal)
+            tujuan = next(tujuan_cb.itemText(j)
+                          for j in range(1, tujuan_cb.count()))
+            tujuan_cb.setCurrentText(tujuan)
+        assert dlg._mappings_complete()
         t0 = time.perf_counter()
         dlg._recompute()  # sinkron (jalur test — sama dgn jalur worker)
         dt = time.perf_counter() - t0

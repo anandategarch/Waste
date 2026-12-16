@@ -2,6 +2,9 @@
 setlocal EnableExtensions
 chcp 65001 >nul
 cd /d "%~dp0"
+REM v2.25.1 - CRITICAL FIXES: stale mapping, Mode Aman+ambigu, atomic guard
+REM (pemetaan = pilihan widget aktual; Mode Aman memblokir staging bila ada
+REM transfer ambigu; kolom identitas hilang = RAISE, file byte-identical).
 REM v2.25.0 - MASS TRANSFER: reliability, safety (Mode Aman/Parsial) & UX
 REM (dialog responsif QScrollArea + footer permanen; pemetaan tanpa
 REM default otomatis + filter transparan; MODE AMAN/PARSIAL; total per
