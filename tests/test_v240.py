@@ -800,12 +800,21 @@ class TestMassTransferDialog:
                      for i in range(dlg._sd_list.count())]
             assert any(t.startswith("WASTE BAHAN") for t in texts)
             assert any(t.startswith("PACKAGING") for t in texts)
-            # Centang kedua SD → tabel pemetaan dibangun (asal default
-            # = kategori tersering di SD itu utk WB).
+            # Centang kedua SD → tabel pemetaan dibangun. v2.25.0
+            # (P1-2): combo asal/tujuan MULAI dari PLACEHOLDER — TIDAK
+            # ada asal terpilih otomatis (default 'kategori tersering'
+            # dibuang: user tak sadari SOURCE DATA sudah termapping).
             dlg._set_all_sd(True)
             assert dlg._map_table.rowCount() == 2
-            asal0 = dlg._map_table.cellWidget(0, 1).currentText()
-            assert asal0 == "Handling"  # tersering di WASTE BAHAN (3>2)
+            from ui.view_anomali import _PH_KET_ASAL as _PH_A, \
+                _PH_DATA
+            asal0 = dlg._map_table.cellWidget(0, 1)
+            tujuan0 = dlg._map_table.cellWidget(0, 2)
+            assert asal0.currentText() == _PH_A
+            assert asal0.currentData() == _PH_DATA
+            assert tujuan0.currentData() == _PH_DATA
+            # Tombol Tampung nonaktif selama pemetaan belum lengkap.
+            assert not dlg._btn_ok.isEnabled()
             # Set pemetaan eksplisit utk kedua SD.
             self._set_map(dlg, 0, "Handling", "Over Stock")
             self._set_map(dlg, 1, "Handling", "Over Stock")
@@ -842,22 +851,28 @@ class TestMassTransferDialog:
 
     def test_dialog_sama_pemetaan_semua_sd(self, tmp_path):
         """Opsi 'pemetaan sama utk semua SD' menerapkan satu (asal →
-        tujuan) ke seluruh SD terpilih."""
+        tujuan) ke seluruh SD terpilih.
+
+        v2.25.0 (P1-2 — kontrak berubah, alasan terdokumentasi): combo
+        sama-mapping MULAI dari PLACEHOLDER — default asal otomatis
+        ('kategori tersering') DIHAPUS. Pemetaan dipilih EKSPLISIT."""
         _qapp()
         dlg, ctx, p = self._mk(tmp_path)
         try:
             dlg._set_all_sd(True)
             dlg._cb_same.setChecked(True)
-            # Default asal = kategori tersering global (Handling).
-            assert dlg._same_asal.currentText() == "Handling"
-            tujuan = dlg._same_tujuan.currentText()
-            assert tujuan and tujuan != "Handling"
+            from ui.view_anomali import _PH_KET_ASAL as _PH_A
+            # v2.25.0: TIDAK ada default asal terpilih otomatis.
+            assert dlg._same_asal.currentText() == _PH_A
+            # Pilih pemetaan EKSPLISIT: Handling → Over Stock.
+            dlg._same_asal.setCurrentText("Handling")
+            dlg._same_tujuan.setCurrentText("Over Stock")
             # Semua baris tabel memakai pemetaan sama.
             for i in range(dlg._map_table.rowCount()):
                 assert dlg._map_table.cellWidget(
                     i, 1).currentText() == "Handling"
                 assert dlg._map_table.cellWidget(
-                    i, 2).currentText() == tujuan
+                    i, 2).currentText() == "Over Stock"
             dlg._recompute()
             assert len(dlg._plan["entries"]) == 4
         finally:
@@ -1088,4 +1103,4 @@ class TestHelpers:
         from waste_anomaly import __version__
         cfg = json.loads((REPO / "waste_anomaly" / "config.json").read_text(
             encoding="utf-8"))
-        assert APP_VERSION == __version__ == cfg.get("version") == "2.24.1"
+        assert APP_VERSION == __version__ == cfg.get("version") == "2.25.0"
