@@ -4410,8 +4410,10 @@ class MassTransferDialog(QDialog):
             "nilai) SEKALIGUS.\nBELUM ditulis ke file Excel — kumpulkan "
             "operasi lain, lalu klik '💾 Proses semua ke file Excel' "
             "(satu transaksi per file + validasi + verifikasi).\n"
-            "Aktif hanya bila SELURUH SOURCE DATA terpilih sudah punya "
-            "pemetaan asal & tujuan yg valid.")
+            "Aktif bila minimal satu SOURCE DATA terpilih memiliki "
+            "pemetaan asal & tujuan yg valid. Hanya SOURCE DATA yg sudah "
+            "dipetakan yg masuk preview dan staging; yg belum dipetakan "
+            "diabaikan dan ditandai jelas.")
         self._btn_ok.setEnabled(False)
         self._btn_ok.clicked.connect(self._on_ok)
         fl.addWidget(self._btn_ok)
@@ -4547,10 +4549,19 @@ class MassTransferDialog(QDialog):
             and _tr_norm(v[0]) != _tr_norm(v[1])
 
     def _mappings_complete(self) -> bool:
-        """Seluruh SOURCE DATA terpilih punya pemetaan wajib lengkap
-        (P1-2.F — preview hanya dihitung setelah lengkap)."""
+        """True bila SELURUH SOURCE DATA terpilih telah dipetakan valid."""
         sds = self._selected_sds()
         return bool(sds) and all(self._map_valid_for(sd) for sd in sds)
+
+    def _mappings_ready(self) -> bool:
+        """True bila minimal satu SOURCE DATA terpilih punya mapping valid.
+
+        Mapping yang belum lengkap tidak dikirim ke planner dan tidak ikut
+        staging; ini memungkinkan SOURCE DATA lain yang sudah siap tetap
+        diproses tanpa mengasumsikan pilihan asal/tujuan yang belum dibuat.
+        """
+        sds = self._selected_sds()
+        return bool(sds) and any(self._map_valid_for(sd) for sd in sds)
 
     def _update_map_status(self) -> None:
         n_ok, n_sel, incomplete = self._mapping_status()
@@ -4559,13 +4570,23 @@ class MassTransferDialog(QDialog):
         elif incomplete:
             names = ", ".join(incomplete[:5]) + (
                 f" (+{len(incomplete) - 5})" if len(incomplete) > 5 else "")
-            self._lbl_map.setText(
-                f"⚠ Pemetaan belum lengkap: {len(incomplete)} dari {n_sel} "
-                f"SOURCE DATA belum punya KETERANGAN asal & tujuan "
-                f"(placeholder berarti BELUM dipilih) — tombol Tampung "
-                f"nonaktif sampai lengkap. Belum lengkap: {names}")
+            if n_ok:
+                self._lbl_map.setText(
+                    f"✓ {n_ok} dari {n_sel} SOURCE DATA sudah dipetakan. "
+                    f"{len(incomplete)} belum dipetakan dan TIDAK ikut "
+                    f"preview/staging — tombol Tampung dapat dipakai "
+                    f"untuk {n_ok} SOURCE DATA yg siap. Belum dipetakan: "
+                    f"{names}")
+            else:
+                self._lbl_map.setText(
+                    f"⚠ Belum ada pemetaan valid: {len(incomplete)} dari "
+                    f"{n_sel} SOURCE DATA belum punya KETERANGAN asal & "
+                    f"tujuan (placeholder berarti BELUM dipilih). Isi "
+                    f"minimal satu pemetaan untuk mengaktifkan preview "
+                    f"dan tombol Tampung. Belum dipetakan: {names}")
             self._lbl_map.setToolTip(
-                "SOURCE DATA tanpa pemetaan lengkap:\n" +
+                "SOURCE DATA yang belum dipetakan (tidak ikut preview/"
+                "staging):\n" +
                 "\n".join(f"  • {sd}" for sd in incomplete))
         else:
             self._lbl_map.setText(
@@ -4902,11 +4923,11 @@ class MassTransferDialog(QDialog):
             return False
 
     def _refresh_ok_button(self) -> None:
-        """v2.25.1 (P1-B): status tombol Tampung = perlu rencana + entry
-        + pemetaan lengkap + (Mode Aman) NOL transfer ambigu."""
+        """Tombol aktif bila ada entry dari mapping valid; Mode Aman
+        tetap memblokir seluruh staging bila preview mengandung ambigu."""
         plan = self._plan
         enabled = bool(plan and plan.get("entries")) \
-            and self._mappings_complete()
+            and self._mappings_ready()
         if enabled and self._ambigu_block_active():
             enabled = False
         self._btn_ok.setEnabled(enabled)
@@ -4951,9 +4972,12 @@ class MassTransferDialog(QDialog):
         return "auto", set()
 
     def _recompute_dispatch(self) -> None:
-        """Rute recompute: pemetaan belum lengkap → bersihkan preview;
-        dataset besar → worker background (P2-5); kecil → sinkron."""
-        if not self._mappings_complete():
+        """Hitung preview dari SOURCE DATA yang sudah punya mapping valid.
+
+        Dataset besar memakai worker background (P2-5); dataset kecil
+        dihitung sinkron. SOURCE DATA terpilih tanpa mapping dilewati.
+        """
+        if not self._mappings_ready():
             self._clear_plan_ui()
             return
         try:
@@ -4967,7 +4991,7 @@ class MassTransferDialog(QDialog):
 
     def _recompute(self) -> None:
         """Hitung rencana massal (sinkron — jalur kecil/test) + render."""
-        if not self._mappings_complete():
+        if not self._mappings_ready():
             self._clear_plan_ui()
             return
         self._plan_gen += 1
@@ -5015,9 +5039,10 @@ class MassTransferDialog(QDialog):
         nonaktif + petunjuk jelas (bukan rencana parsial yg menyesatkan)."""
         self._plan = None
         self._lbl_prev.setText(
-            "Centang SOURCE DATA + isi pemetaan (asal & tujuan) utk "
-            "SELURUH SOURCE DATA terpilih dulu — preview dihitung hanya "
-            "setelah pemetaan lengkap.")
+            "Centang SOURCE DATA dan isi pemetaan asal & tujuan yang valid "
+            "pada minimal satu SOURCE DATA. Preview/staging hanya memuat "
+            "SOURCE DATA yang sudah dipetakan; SOURCE DATA terpilih yang "
+            "belum dipetakan tidak ikut diproses.")
         self._preview.setRowCount(0)
         self._preview_rows = []
         self._lbl_pf.setText("")
@@ -5095,8 +5120,11 @@ class MassTransferDialog(QDialog):
         n_amb = st.get("n_ambiguous", 0)
         n_skip = len(plan.get("skipped") or [])
         units_txt = _fmt_unit_totals(st)
+        n_selected = len(self._selected_sds())
+        _, _n_sel, unmapped_sds = self._mapping_status()
         lines = [
-            f"{st.get('n_mappings', 0)} SOURCE DATA dipilih · "
+            f"{st.get('n_mappings', 0)} SOURCE DATA dipetakan dari "
+            f"{n_selected} dipilih · "
             f"{st.get('n_matched_rows', 0)} baris sumber ditemukan → "
             f"{st.get('n_transfers', 0)} transfer siap "
             f"({st.get('n_tgt_existing', 0)} ke baris tujuan existing · "
@@ -5104,6 +5132,13 @@ class MassTransferDialog(QDialog):
             f"{st.get('n_days', 0)} hari nilai · total per SATUAN: "
             f"{units_txt}"
         ]
+        if unmapped_sds:
+            names = ", ".join(unmapped_sds[:5]) + (
+                f" (+{len(unmapped_sds) - 5})"
+                if len(unmapped_sds) > 5 else "")
+            lines.append(
+                f"⚠ {len(unmapped_sds)} SOURCE DATA belum dipetakan dan "
+                f"TIDAK ikut preview/staging: {names}.")
         if n_amb:
             lines.append(
                 f"⚠ {n_amb} transfer AMBIGU (>1 baris tujuan cocok "
@@ -5403,12 +5438,12 @@ class MassTransferDialog(QDialog):
                 "saat ini.\nPeriksa SOURCE DATA terpilih, pemetaan, "
                 "filter, dan hari.")
             return
-        if not self._mappings_complete():
-            # Defensive — tombol sudah nonaktif; jaga kontrak P1-2.C.
+        if not self._mappings_ready():
+            # Defensive: tidak boleh ada staging tanpa mapping valid.
             QMessageBox.information(
-                self, "Pemetaan belum lengkap",
-                "Seluruh SOURCE DATA terpilih harus memiliki pemetaan "
-                "asal & tujuan yang valid sebelum menampung.")
+                self, "Pemetaan belum tersedia",
+                "Pilih SOURCE DATA dan isi pemetaan asal serta tujuan yang "
+                "valid pada minimal satu SOURCE DATA sebelum menampung.")
             return
         # v2.25.1 (P1-B): MODE AMAN + transfer ambigu → TIDAK ADA entry
         # boleh ditampung (defensif — tombol sudah nonaktif; jaga bahwa
@@ -5431,6 +5466,15 @@ class MassTransferDialog(QDialog):
         st = plan["stats"]
         n_amb = st["n_ambiguous"]
         n_skip = len(plan.get("skipped") or [])
+        _, n_selected, unmapped_sds = self._mapping_status()
+        unmapped_txt = ""
+        if unmapped_sds:
+            names = ", ".join(unmapped_sds[:6]) + (
+                f" (+{len(unmapped_sds) - 6})"
+                if len(unmapped_sds) > 6 else "")
+            unmapped_txt = (
+                f"⚠ {len(unmapped_sds)} SOURCE DATA terpilih belum "
+                f"dipetakan dan TIDAK ikut ditampung: {names}.\n")
         atomic = self._atomic_mode()
         if atomic:
             # P1-B: saat sampai sini dgn Mode Aman berarti n_amb == 0.
@@ -5462,7 +5506,9 @@ class MassTransferDialog(QDialog):
             f"Tampung {st['n_transfers']} operasi PINDAH KETERANGAN ke "
             f"daftar staging?\n\n"
             f"  Mode        : {mode_txt}\n\n"
-            f"  SOURCE DATA : {st['n_mappings']} dipilih\n"
+            f"  SOURCE DATA : {st['n_mappings']} dipetakan dari "
+            f"{n_selected} dipilih\n"
+            f"{unmapped_txt}"
             f"  Baris sumber: {st['n_matched_rows']} cocok filter → "
             f"{st['n_transfers']} diproses\n"
             f"  Transfer    : {st['n_transfers']} "
