@@ -17,6 +17,9 @@ membuat rencana untuk SOURCE DATA yang ada di daftar tersebut.
   pada SOURCE DATA yang dipilih.
 - SOURCE DATA tanpa mapping valid tidak dikirim ke planner, preview, atau staging.
   Tidak ada asal/tujuan yang dipilih otomatis.
+- Setiap perubahan mapping, filter, SOURCE DATA, atau hari langsung
+  menginvalidasi preview lama, menonaktifkan tombol, dan menaikkan generation
+  ID sebelum debounce. Hasil worker lama tidak dapat dipakai untuk staging.
 - Label status, ringkasan preview, dan konfirmasi menampilkan jumlah serta nama
   SOURCE DATA yang belum dipetakan agar cakupan proses tidak ambigu.
 - Validasi asal dan tujuan tetap eksplisit dan keduanya harus berbeda.
@@ -41,6 +44,8 @@ membuat rencana untuk SOURCE DATA yang ada di daftar tersebut.
   memuat SOURCE DATA yang dipetakan.
 - Semua SOURCE DATA dipetakan: seluruh cakupan terpilih kembali diproses.
 - Konfirmasi menyebut SOURCE DATA yang belum dipetakan dan tidak ikut staging.
+- Perubahan input langsung menonaktifkan tombol sampai preview terbaru siap;
+  generation ID mencegah hasil worker lama menimpa rencana terkini.
 - Mapping basi yang dihapus tidak muncul kembali dalam rencana.
 - Pengamanan Mode Aman terhadap transfer ambigu tidak dilonggarkan.
 
