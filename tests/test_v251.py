@@ -233,8 +233,8 @@ class TestStaleMappingFix:
     def test_stale_mapping_dihapus_saat_asal_jadi_tujuan(self, tmp_path):
         """Skenario utama spec §3: Handling→Over Stock tersimpan; asal
         diganti ke Over Stock → tujuan placeholder; pemetaan lama
-        DIHAPUS; _mappings_complete False; preview kosong; tombol
-        Tampung nonaktif; _current_mappings tak mengirim basi."""
+        DIHAPUS; _mappings_complete False; preview tetap boleh memuat
+        SOURCE DATA lain yang masih valid, tanpa entry stale WB_SD."""
         _qapp()
         from ui.view_anomali import _PH_DATA
         dlg, ctx, p = _mk_dlg(tmp_path)
@@ -258,12 +258,17 @@ class TestStaleMappingFix:
             assert not dlg._map_valid_for(WB_SD)
             # 6. _mappings_complete() False.
             assert not dlg._mappings_complete()
-            # 7. Preview kosong setelah recompute.
+            # 7. Preview tetap memuat SD lain yang masih valid; mapping
+            #    basi WB_SD tidak boleh muncul dalam rencana.
             dlg._recompute()
-            assert dlg._plan is None
-            assert dlg._preview.rowCount() == 0
-            # 8. Tombol Tampung nonaktif.
-            assert not dlg._btn_ok.isEnabled()
+            assert dlg._plan is not None
+            assert dlg._plan["stats"]["n_mappings"] == 1
+            assert dlg._plan["entries"]
+            assert {e["source_data"] for e in dlg._plan["entries"]} == {
+                SD_PKG}
+            assert dlg._preview.rowCount() > 0
+            # 8. Tombol aktif untuk entry SD_PKG yang valid saja.
+            assert dlg._btn_ok.isEnabled()
             # 9. _current_mappings() tidak mengirim mapping lama.
             maps = dlg._current_mappings()
             assert all(m["source_data"] != WB_SD for m in maps)

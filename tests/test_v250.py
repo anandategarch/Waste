@@ -5,8 +5,10 @@ Deep-audit fitur Pindah Keterangan Massal (task P1/P2) — kategori test:
   [A] UI/UX        — QScrollArea + footer permanen + dialog responsif
                      (maks ±90% tinggi layar) + preview berfungsi.
   [B] Pemetaan     — placeholder asal/tujuan (TANPA default otomatis),
-                     Tampung nonaktif selama belum lengkap, asal==tujuan
-                     ditolak, mode sama-mapping, pilihan tak direset.
+                     Tampung aktif setelah minimal satu SOURCE DATA valid
+                     dipetakan; SD tanpa mapping dilewati dengan jelas,
+                     asal==tujuan ditolak, mode sama-mapping, pilihan
+                     tak direset.
   [C] Filter       — default '(semua)', reset, ringkasan aktif,
                      peringatan satu barang.
   [D] Mode Aman &  — atomic=True: satu transfer gagal → SELURUH transaksi
@@ -311,26 +313,89 @@ class TestMappingPlaceholder:
         finally:
             dlg.deleteLater()
 
-    def test_tampung_nonaktif_hingga_lengkap(self, tmp_path):
-        """P1-2.C: satu SD belum punya pemetaan → tombol Tampung
-        nonaktif; setelah lengkap → aktif."""
+    def test_tampung_aktif_setelah_minimal_satu_sd_valid(self, tmp_path):
+        """Satu SOURCE DATA valid sudah cukup utk preview dan staging.
+        SOURCE DATA terpilih lain yg belum dipetakan tidak menghalangi
+        transfer valid dan tidak ikut masuk rencana."""
         _qapp()
         dlg, ctx, p = _mk_dlg(tmp_path)
         try:
             dlg._set_all_sd(True)
             assert not dlg._btn_ok.isEnabled()
-            assert dlg._plan is None  # P1-2.F — belum lengkap → tanpa plan
-            # Isi satu SD saja — masih ada yg belum lengkap.
-            dlg._map_table.cellWidget(0, 1).setCurrentText("Handling")
-            dlg._map_table.cellWidget(0, 2).setCurrentText("Over Stock")
-            dlg._recompute()
-            assert not dlg._btn_ok.isEnabled()
             assert dlg._plan is None
-            # Lengkapi SD kedua.
-            dlg._map_table.cellWidget(1, 1).setCurrentText("Handling")
-            dlg._map_table.cellWidget(1, 2).setCurrentText("Over Stock")
+            row = dlg._map_row_for(WB_SD)
+            assert row is not None
+            dlg._map_table.cellWidget(row, 1).setCurrentText("Handling")
+            dlg._map_table.cellWidget(row, 2).setCurrentText("Over Stock")
             dlg._recompute()
             assert dlg._plan is not None
+            assert dlg._plan["stats"]["n_mappings"] == 1
+            assert dlg._plan["entries"]
+            assert {e["source_data"] for e in dlg._plan["entries"]} == {
+                WB_SD}
+            assert not dlg._mappings_complete()
+            assert dlg._btn_ok.isEnabled()
+            assert "TIDAK ikut" in dlg._lbl_map.text()
+            # Setelah SOURCE DATA kedua dipetakan, keduanya masuk preview.
+            row2 = dlg._map_row_for(SD_PKG)
+            assert row2 is not None
+            dlg._map_table.cellWidget(row2, 1).setCurrentText("Handling")
+            dlg._map_table.cellWidget(row2, 2).setCurrentText("Over Stock")
+            dlg._recompute()
+            assert dlg._mappings_complete()
+            assert dlg._plan["stats"]["n_mappings"] == 2
+            assert dlg._btn_ok.isEnabled()
+        finally:
+            dlg.deleteLater()
+
+    def test_on_ok_hanya_menampung_sd_terpetakan(self, tmp_path, monkeypatch):
+        """Konfirmasi menjelaskan SD yang belum dipetakan; staging hanya
+        berisi entry dari SOURCE DATA yang memiliki mapping valid."""
+        _qapp()
+        from PySide6.QtWidgets import QMessageBox
+        captured = {}
+
+        def fake_exec(box):
+            captured["text"] = box.text()
+            return QMessageBox.StandardButton.Yes
+
+        monkeypatch.setattr(QMessageBox, "exec", fake_exec)
+        dlg, ctx, p = _mk_dlg(tmp_path)
+        try:
+            dlg._set_all_sd(True)
+            row = dlg._map_row_for(WB_SD)
+            assert row is not None
+            dlg._map_table.cellWidget(row, 1).setCurrentText("Handling")
+            dlg._map_table.cellWidget(row, 2).setCurrentText("Over Stock")
+            dlg._recompute()
+            assert dlg._btn_ok.isEnabled()
+            dlg._on_ok()
+            assert dlg.entries
+            assert all(e["source_data"] == WB_SD for e in dlg.entries)
+            assert "SOURCE DATA terpilih belum dipetakan" in captured["text"]
+            assert SD_PKG in captured["text"]
+        finally:
+            dlg.deleteLater()
+
+    def test_perubahan_input_segera_membatalkan_preview_lama(
+            self, tmp_path):
+        """Preview lama tidak boleh ditampung selama debounce atau saat
+        worker lama masih berjalan setelah pilihan berubah."""
+        _qapp()
+        dlg, ctx, p = _mk_dlg(tmp_path)
+        try:
+            _fill_both_maps(dlg)
+            assert dlg._plan is not None
+            assert dlg._btn_ok.isEnabled()
+            old_gen = dlg._plan_gen
+            dlg._flt_barang.setCurrentText("SAUS")
+            assert dlg._plan is None
+            assert dlg._preview.rowCount() == 0
+            assert not dlg._btn_ok.isEnabled()
+            assert dlg._plan_gen > old_gen
+            dlg._recompute()
+            assert dlg._plan is not None
+            assert dlg._plan["stats"]["n_mappings"] == 2
             assert dlg._btn_ok.isEnabled()
         finally:
             dlg.deleteLater()
