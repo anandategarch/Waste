@@ -377,6 +377,29 @@ class TestMappingPlaceholder:
         finally:
             dlg.deleteLater()
 
+    def test_perubahan_input_segera_membatalkan_preview_lama(
+            self, tmp_path):
+        """Preview lama tidak boleh ditampung selama debounce atau saat
+        worker lama masih berjalan setelah pilihan berubah."""
+        _qapp()
+        dlg, ctx, p = _mk_dlg(tmp_path)
+        try:
+            _fill_both_maps(dlg)
+            assert dlg._plan is not None
+            assert dlg._btn_ok.isEnabled()
+            old_gen = dlg._plan_gen
+            dlg._flt_barang.setCurrentText("SAUS")
+            assert dlg._plan is None
+            assert dlg._preview.rowCount() == 0
+            assert not dlg._btn_ok.isEnabled()
+            assert dlg._plan_gen > old_gen
+            dlg._recompute()
+            assert dlg._plan is not None
+            assert dlg._plan["stats"]["n_mappings"] == 2
+            assert dlg._btn_ok.isEnabled()
+        finally:
+            dlg.deleteLater()
+
     def test_asal_tujuan_sama_ditolak(self, tmp_path):
         """P1-2.C: asal == tujuan (setelah normalisasi) tidak valid —
         pemetaan tak tersimpan → tombol nonaktif, preview kosong."""
