@@ -4934,8 +4934,23 @@ class MassTransferDialog(QDialog):
 
     # ------------------------------------------------------------ recompute
     def _schedule_recompute(self, *_a) -> None:
-        if getattr(self, "_timer", None) is not None:
-            self._timer.start()
+        timer = getattr(self, "_timer", None)
+        if timer is None:
+            return
+        # Invalidasi preview SEGERA, bukan setelah debounce. Tanpa ini,
+        # tombol masih bisa menampung plan lama selama 150 ms atau ketika
+        # worker lama selesai sebelum dispatch recompute terbaru.
+        self._plan_gen += 1
+        self._plan = None
+        self._preview.setRowCount(0)
+        self._preview_rows = []
+        self._btn_ok.setEnabled(False)
+        self._btn_export.setEnabled(False)
+        self._lbl_prev.setText(
+            "Pilihan berubah — preview sedang dihitung ulang. Tombol "
+            "Tampung aktif setelah preview terbaru siap.")
+        self._lbl_pf.setText("")
+        timer.start()
 
     def _current_mappings(self) -> list[dict]:
         """v2.25.1 (P1-A): pemetaan dibaca dari pilihan AKTUAL widget
